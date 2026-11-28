@@ -2257,8 +2257,12 @@ def uninstall() -> None:
 
 # ── Hosted profile ──────────────────────────────────────────────────────────────────────────────────────────
 
-_BLOCKED_EXACT = {"/internal/folder_paths", "/models"}
-_BLOCKED_PREFIX = ("/internal/logs", "/models/", "/view_metadata/", "/experiment/models")
+# Hosted profile: routes that only exist to browse the box (never needed to run a protected workflow). /userdata
+# serves saved workflow JSON off disk; /manager is ComfyUI-Manager's file browser / installer. Blocking these does
+# not touch the core canvas, which loads from /extensions and /api (left alone). (owner 2026-11-29 IP protection; agy)
+_BLOCKED_EXACT = {"/internal/folder_paths", "/models", "/userdata", "/manager"}
+_BLOCKED_PREFIX = ("/internal/logs", "/models/", "/view_metadata/", "/experiment/models",
+                   "/userdata/", "/manager/")
 _HOSTED_REFUSAL = "Not available: this server runs in H2Vault hosted mode (protected workflows only)."
 _model_cache: dict = {}
 
@@ -2293,9 +2297,15 @@ def _server_model_names() -> set:
     return names
 
 
-def _redact_object_info(info, model_names: set):
+def _redact_object_info(info, model_names: set, allowed_classes: Optional[frozenset] = None):
     if not isinstance(info, dict):
         return info
+    if allowed_classes is not None:
+        # Hosted: a client may only run allowlisted classes, so it may only SEE them. Every other class (the
+        # proprietary inner nodes included) is dropped from /object_info entirely - the user can no longer enumerate
+        # or identify them by name/inputs. (owner 2026-11-29 IP protection; agy S2)
+        for key in [k for k in info if k not in allowed_classes]:
+            del info[key]
     for spec in info.values():
         inputs = spec.get("input") if isinstance(spec, dict) else None
         for section in (inputs or {}).values() if isinstance(inputs, dict) else []:
@@ -2347,7 +2357,8 @@ def hosted_middleware(*, model_names: Optional[Callable[[], set]] = None,
                 info = _json.loads(resp.body)
             except Exception:  # noqa: BLE001
                 return refuse()
-            return web.json_response(_redact_object_info(info, set(names_fn())), status=resp.status)
+            return web.json_response(_redact_object_info(info, set(names_fn()), allowed_classes),
+                                     status=resp.status)
         return await handler(request)
 
     return h2vault_hosted_guard
