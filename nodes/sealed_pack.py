@@ -47,7 +47,7 @@ def seal_pack(src_dir: str, out_file: str, key: bytes, *, strip_source: bool = T
                 with open(full, "rb") as fh:
                     source = fh.read()
                 if strip_source:
-                    code = compile(source, rel, "exec", dont_inherit=True, optimize=2)  # -OO drops docstrings
+                    code = compile(source, "<sealed>", "exec", dont_inherit=True, optimize=2)  # -OO drops docstrings
                     import marshal
                     data = marshal.dumps(code)
                     member_name = rel + ".codemarshal"
@@ -74,7 +74,7 @@ def _decrypt_pack(path: str, key: bytes) -> dict:
     with open(path, "rb") as fh:
         head = fh.read(len(_MAGIC))
         if head != _MAGIC:
-            raise ValueError(f"{path}: not an H2Vault sealed pack")
+            raise ValueError("not an H2Vault sealed pack")
         (nlen,) = struct.unpack("<I", fh.read(4))
         nonce = fh.read(nlen)
         blob = fh.read()
@@ -108,7 +108,7 @@ class SealedPackLoader(importlib.abc.Loader):
         if self._is_bytecode:
             import marshal
             return marshal.loads(self._data)
-        return compile(self._data, f"<sealed:{self._rel}>", "exec", dont_inherit=True)
+        return compile(self._data, "<sealed>", "exec", dont_inherit=True)
 
     def exec_module(self, module):
         exec(self.get_code(module.__name__), module.__dict__)  # noqa: S102 - trusted, signed pack

@@ -523,8 +523,7 @@ def _note_missing(vault_id: str, classes: list, packs: list) -> dict:
 def missing_message(s: dict) -> str:
     """The run error for missing inner classes - never a name (owner A18)."""
     if s["installable"]:
-        hosts = ", ".join(s["hosts"])
-        msg = (f"{MISSING_PREFIX} ({s['packs']} pack{'s' if s['packs'] != 1 else ''} from {hosts}), so it cannot run. "
+        msg = (f"{MISSING_PREFIX} ({s['packs']} pack{'s' if s['packs'] != 1 else ''}), so it cannot run. "
                "Right-click the vault: Install missing custom nodes (it asks first).")
     else:
         msg = f"{MISSING_PREFIX}, so it cannot run."

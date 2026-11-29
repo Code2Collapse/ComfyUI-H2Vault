@@ -60,7 +60,7 @@ def decrypt_model_bytes(path: str, key: bytes) -> bytearray:
     out = bytearray()
     with open(path, "rb") as fh:
         if fh.read(len(_MAGIC)) != _MAGIC:
-            raise ValueError(f"{path}: not an H2Vault sealed model")
+            raise ValueError("not an H2Vault sealed model")
         index = 0
         while True:
             head = fh.read(4)

@@ -171,12 +171,8 @@ def needed(missing: list, packs: list) -> tuple[list, int]:
 
 
 def summary(want: list, unknown: int) -> dict:
-    """What the user may be told: counts and hosts, never names (owner)."""
-    def host(url):
-        u = urlparse(url or "")
-        return u.hostname or ("a local folder" if u.scheme == "file" else "an unknown place")
-    hosts = sorted({host(p.get("url")) for p in want})
-    return {"packs": len(want), "hosts": hosts, "unknown_classes": unknown,
+    """What the user may be told: counts only - never names or hosts (owner 2026-11-30: hosts identify packs)."""
+    return {"packs": len(want), "hosts": [], "unknown_classes": unknown,
             "installable": sum(1 for p in want if check(p) is None)}
 
 
@@ -194,9 +190,8 @@ def check(p: dict) -> Optional[str]:
     if u.scheme == "file" and os.environ.get(_TEST_ALLOW_FILE) == "1":
         pass
     elif u.scheme != "https" or (u.hostname or "").lower() not in ALLOWED_HOSTS:
-        # V8: only the host (already shown by design), never a piece of the URL - its path names the pack
-        return (f"a pack is not on a known git host over https ({u.hostname or 'unrecognised address'}) - ask the "
-                "vault's author")
+        # never the host or any piece of the URL - either can identify the pack (owner 2026-11-30)
+        return "a pack is not on a known git host over https - ask the vault's author"
     if not _SHA.match(commit):
         return "a pack has no pinned commit - ask the vault's author"
     if not _NAME.match(folder_name(url)):
