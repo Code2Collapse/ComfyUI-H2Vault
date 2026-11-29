@@ -52,6 +52,14 @@ from typing import Any, Optional
 from . import packs as vault_packs
 from .crypto import VaultError
 
+_GENERIC_FAILURE = "The vault could not finish this step. Try again; if it keeps failing, ask the vault's author."
+
+
+def _sanitized_failure(exc: BaseException) -> None:
+    """L9.362: log that a vault route failed - only the exception TYPE, never its text (paths/names live there)."""
+    import logging
+    logging.getLogger("h2vault").warning("H2Vault: a vault step failed (%s)", type(exc).__name__)
+
 PROFILES = {"locked": 0, "sealed_installs": 1, "sealed_portable": 2, "sealed_licensed": 3}
 PROFILE_NAMES = {v: k for k, v in PROFILES.items()}
 EDIT_IDLE_SECONDS = 6 * 3600           # an edit session also ends when the user leaves the subgraph (owner A18)
@@ -1435,6 +1443,9 @@ def register_routes(server) -> None:
                                          status=getattr(exc, "status", None) or status_on_error)
             except PermissionError as exc:
                 return web.json_response({"ok": False, "error": str(exc)}, status=429)
+            except Exception as exc:  # noqa: BLE001 - L9.362: never let a traceback print a hidden path or name
+                _sanitized_failure(exc)
+                return web.json_response({"ok": False, "error": _GENERIC_FAILURE}, status=500)
         return handler
 
     routes.post("/h2vault/vault/protect")(wrap(protect, 400, offload=True, local_when=lambda b: (
@@ -1463,6 +1474,9 @@ def register_routes(server) -> None:
             return web.json_response(out)
         except VaultError as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=403)
+        except Exception as exc:  # noqa: BLE001 - L9.362: an OSError here would name the install folder
+            _sanitized_failure(exc)
+            return web.json_response({"ok": False, "error": _GENERIC_FAILURE}, status=500)
 
     routes.post("/h2vault/vault/missing")(wrap(missing))
     routes.post("/h2vault/vault/provision/plan")(wrap(provision_plan, local_only="Preparing a vault"))
