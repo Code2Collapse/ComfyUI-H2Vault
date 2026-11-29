@@ -1318,14 +1318,15 @@ class WindowLogFilter(logging.Filter):
         return True
 
 
-_HASH_NAME_RE = re.compile(r"^h2v[\\/]")                  # provision.HASH_DIR: V7 hash-named model copies
-_HASH_SCRUB_EXACT = {"/object_info", "/embeddings", "/api/assets"}
+_HASH_NAME_RE = re.compile(r"(?:^|[\\/])h2v[\\/]")       # provision.HASH_DIR; L9.361: also below a subfolder
+_HASH_BODY_RE = re.compile(rb"h2v(?:/|\\\\)")             # raw JSON body: "h2v/" or an escaped "h2v\\"
+_HASH_SCRUB_EXACT = {"/object_info", "/embeddings", "/api/assets", "/experiment/models"}
 _HASH_SCRUB_PREFIX = ("/object_info/", "/models/", "/experiment/models/")
 _HASH_NAME_KEYS = ("name", "loader_path", "filename", "path")
 
 
 def _is_hash_name(s) -> bool:
-    return isinstance(s, str) and bool(_HASH_NAME_RE.match(s))
+    return isinstance(s, str) and bool(_HASH_NAME_RE.search(s))
 
 
 def scrub_hash_names(obj):
@@ -1377,7 +1378,7 @@ def hash_folder_middleware(*, concealer: "Optional[Concealer]" = None):
         p = path[4:] if path.startswith("/api/") and not path.startswith("/api/assets") else path
         if p.startswith("/view_metadata/") and _is_hash_name(request.query.get("filename", "")):
             return not_found()
-        if p.startswith("/experiment/models/preview/") and re.search(r"/\d+/h2v[\\/]", p):
+        if p.startswith("/experiment/models/preview/") and re.search(r"/\d+/(?:.*[\\/])?h2v[\\/]", p):
             return not_found()
         if any(_cur(c).protected_vault_of(request.query.get(k)) is not None for k in _NODE_ID_QUERY_KEYS):
             return not_found()                               # V8: a node inside a vault is not described by id
@@ -1387,7 +1388,7 @@ def hash_folder_middleware(*, concealer: "Optional[Concealer]" = None):
         if not (p in _HASH_SCRUB_EXACT or p.startswith(_HASH_SCRUB_PREFIX)):
             return resp
         body = getattr(resp, "body", None)
-        if not isinstance(body, (bytes, bytearray)) or not (b'"h2v/' in body or b'"h2v\\\\' in body):
+        if not isinstance(body, (bytes, bytearray)) or not _HASH_BODY_RE.search(body):
             return resp
         try:
             data = _json.loads(bytes(body))
