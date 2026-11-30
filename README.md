@@ -119,9 +119,11 @@ To let another installation run a Sealed vault: on that machine, right-click any
 (or H2Vault menu > My installation code), send the code (a public key, safe to share) or the key file, and paste it
 under "Other installations" when you protect, or later in **Manage installations & editors**.
 
-When a vault needs custom nodes a machine lacks, the run says how many packs are missing and from which hosts (never
-their names), and offers **Install missing custom nodes** - only after a click, from github.com / gitlab.com /
-codeberg.org / bitbucket.org, at the commit the author used. Install their Python requirements with ComfyUI Manager.
+When a vault needs custom nodes a machine lacks, the run says how many packs are missing (never their names or
+hosts), and offers **Install missing custom nodes** - only after a click, from github.com / gitlab.com /
+codeberg.org / bitbucket.org, at the commit the author used. The packs are installed **sealed** (see below); H2Vault
+never installs Python requirements and only says how many the packs need - ask the vault's author or your
+administrator.
 
 ## Concealed vaults: share a pipeline without revealing its models or nodes
 
@@ -164,12 +166,29 @@ Hosted mode on a server you operate, behind your own login.
 
 A vault can carry, inside its encryption, where to download each model file it uses (URL, size, SHA-256). When
 someone opens the workflow on a ComfyUI that lacks a model, H2Vault downloads it in the background - over HTTPS only,
-resumable, capped at the declared size and checked against the SHA-256 before use - and stores it under a hash name
-(`models/<folder>/h2v/<hash>.<ext>`). Model lists in the browser (node menus, the model library, `/object_info`,
-`/models`, `/api/assets`) never show these copies, and their file metadata is not served. The vault node shows only
-"Preparing this vault · 42 %"; the browser never learns a file name, URL or folder. Missing extensions install from
-the commits pinned inside the vault (they are code: ComfyUI needs a restart). Setting *H2Vault > Run > Install what a
-vault needs*: Install automatically (default) / Ask first / Never.
+resumable, capped at the declared size and checked against the SHA-256 before use. **Every downloaded model is
+encrypted as it arrives** (2026-11-30): no readable byte is ever written to disk, not even a partial download. All
+of them sit in one store, `models/.h2v/<id>.h2m`, where the id is derived from a secret key, so neither the folder
+(checkpoint, LoRA...), the file name nor a public hash tells what a file is. Loaders that read through ComfyUI's
+standard model loading decrypt it in memory; loaders that read files their own way (GGUF loaders, for example)
+cannot use a store file. Copies kept in plain form by older versions are encrypted into the store and deleted. Model
+lists in the browser (node menus, the model library, `/object_info`, `/models`, `/api/assets`) never show these
+files, and their metadata is not served. The vault node shows only "Preparing this vault · 42 %"; the browser
+never learns a file name, URL or folder.
+
+**Missing extensions install sealed** (2026-11-30), from the commits pinned inside the vault. Each pack is fetched
+into a private temporary folder; its Python modules are compiled, encrypted into one file in H2Vault's own user
+folder, and the temporary copy is deleted. Nothing appears in `custom_nodes`: no folder, no `.git` remote, no
+readable source. At start-up H2Vault loads them from memory (ComfyUI needs a restart after an install), and
+`/object_info` never describes their nodes. Limits: a sealed pack carries only Python code, so its web UI and data
+files are not available (the install says how many packs had such files); a pack that imports itself by its own
+module name cannot load. Setting *H2Vault > Run > Install what a vault needs*: Install automatically (default) / Ask
+first / Never.
+
+**Load Video, Load Image and Load Audio inside a vault** (2026-11-30): when the author exposes a loader's file
+picker (core, VideoHelperSuite, Load Video (C2C), any pack), the vault does not publish the author's file names.
+The person who runs it picks from **their own** input folder (image sequences such as `shot.####.png` count as
+video) or uses the **Upload** button, and the server accepts only a file of that kind inside their input folder.
 
 **For authors:** the protect dialog lists the model files your selection uses under *Downloads for people who run
 it*; paste an https:// link for each. H2Vault reads the size and SHA-256 from your own copy when it locks the vault.
