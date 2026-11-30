@@ -784,8 +784,8 @@ def install_missing(body: dict) -> dict:
     want, unknown = vault_packs.needed(classes, plain.get("packs") or [])
     if not want:
         return {"ok": True, "installed": 0, "nothing": not classes, "unknown_classes": unknown}
-    import folder_paths
-    out = vault_packs.install(want, Path(folder_paths.get_folder_paths("custom_nodes")[0]))
+    from . import sealed_install                     # L9.360: sealed into H2Vault's store, never a custom_nodes folder
+    out = sealed_install.install(want)
     return {"ok": True, **out, "unknown_classes": unknown}
 
 

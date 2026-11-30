@@ -47,6 +47,13 @@ try:
 except Exception as _exc:  # noqa: BLE001
     _fail("protected subgraph nodes", _exc)
 
+# L9.360: packs a vault installed SEALED (encrypted, no folder in custom_nodes) are imported from memory here
+try:
+    from .nodes import sealed_install as _sealed
+    _sealed.load_all(NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS)
+except Exception as _exc:  # noqa: BLE001
+    _fail("sealed packs", _exc)
+
 
 def _register_server_side() -> None:
     try:
