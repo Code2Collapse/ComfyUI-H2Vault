@@ -1382,7 +1382,12 @@ def hash_folder_middleware(*, concealer: "Optional[Concealer]" = None):
             return not_found()
         if any(_cur(c).protected_vault_of(request.query.get(k)) is not None for k in _NODE_ID_QUERY_KEYS):
             return not_found()                               # V8: a node inside a vault is not described by id
+        sealed = _sealed_classes()
+        if sealed and p.startswith("/object_info/") and p[len("/object_info/"):] in sealed:
+            return not_found()                               # L9.361: a sealed pack's class is never described
         resp = await handler(request)
+        if sealed and p == "/object_info":
+            resp = _drop_keys(resp, sealed, web, _json)
         if p in _NODE_ID_INDEXES:
             return _scrub_node_index(resp, _NODE_ID_INDEXES[p], c, web, _json)
         if not (p in _HASH_SCRUB_EXACT or p.startswith(_HASH_SCRUB_PREFIX)):
@@ -1400,6 +1405,30 @@ def hash_folder_middleware(*, concealer: "Optional[Concealer]" = None):
         return web.json_response(data, status=resp.status)
 
     return h2vault_hash_folder_guard
+
+
+def _sealed_classes() -> set:
+    """L9.361: class ids registered from SEALED packs (sealed_install.SEALED_CLASSES), found without importing it -
+    this module imports with the stdlib only."""
+    import sys
+    for name, mod in list(sys.modules.items()):
+        if name.endswith("sealed_install") and isinstance(getattr(mod, "SEALED_CLASSES", None), set):
+            if mod.SEALED_CLASSES:
+                return mod.SEALED_CLASSES
+    return set()
+
+
+def _drop_keys(resp, keys, web, _json):
+    body = getattr(resp, "body", None)
+    if not isinstance(body, (bytes, bytearray)):
+        return resp
+    try:
+        data = _json.loads(bytes(body))
+    except Exception:  # noqa: BLE001
+        return web.json_response({"error": "Not found."}, status=404)
+    if not isinstance(data, dict) or not any(k in data for k in keys):
+        return resp
+    return web.json_response({k: v for k, v in data.items() if k not in keys}, status=resp.status)
 
 
 def _scrub_node_index(resp, keys, c, web, _json):
