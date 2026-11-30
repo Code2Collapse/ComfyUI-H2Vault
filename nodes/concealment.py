@@ -260,6 +260,10 @@ def check_public(plain, interface=None, *, class_of: Optional[Callable[[str], An
             public(o, f"An option of control {label!r}")
         if isinstance(p.get("value"), str):
             public(p["value"], f"The value of control {label!r}")
+        if p.get("media") in MEDIA_KINDS:
+            if p.get("options") or p.get("value"):
+                problems.append(f"Control {label!r} is a file picker but carries file names; protect it again.")
+            continue
         if str(p.get("key")) not in aliases and any(_looks_like_file(o) for o in p.get("options") or []):
             problems.append(f"Control {label!r} offers file names. Make it an alias (\"Model A\", \"Model B\") so "
                             "the real files stay inside.")
@@ -463,7 +467,17 @@ def review_inputs(plain, interface=None) -> list:
     return notes
 
 
-PUBLIC_PARAM_FIELDS = ("name", "type", "value", "options", "min", "max", "step", "multiline")
+PUBLIC_PARAM_FIELDS = ("name", "type", "value", "options", "min", "max", "step", "multiline", "media")
+# L9.363: a "media" control is a file picker over the RUNNER's own input folder (Load Video / Load Image / Load
+# Audio inside a vault). It publishes no options and no value (the author's file names stay inside); the vault fills it
+# from the runner's input folder and the server accepts only a plain input file of that kind (resolve_params).
+MEDIA_KINDS = {
+    "video": (".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v", ".gif", ".webp", ".mpg", ".mpeg", ".wmv", ".flv"),
+    "image": (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".exr"),
+    "audio": (".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac", ".opus"),
+}
+SEQ_RE = re.compile(r"^(.*?)(\d{2,9})(\.[A-Za-z0-9]+)$")        # frame file "<prefix><digits><.ext>"
+_SEQ_PAT_RE = re.compile(r"^(.*?)(#{2,9})(\.[A-Za-z0-9]+)$")    # a sequence pattern "<prefix>####<.ext>"
 
 
 def merge_exposure(api, interface, conceal):
@@ -492,6 +506,12 @@ def merge_exposure(api, interface, conceal):
         promoted.append({"key": str(c["key"]), "node": str(c.get("node")), "input": str(c.get("input"))})
         q = {"key": str(c["key"])}
         q.update({k: c[k] for k in PUBLIC_PARAM_FIELDS if k in c})
+        if q.get("media") in MEDIA_KINDS:                    # L9.363: never the author's file names
+            q.pop("options", None)
+            q["value"] = ""
+            q["type"] = "COMBO"
+        else:
+            q.pop("media", None)
         params.append(q)
     api["promoted"] = promoted
     iface["params"] = params
@@ -550,6 +570,9 @@ def public_interface(plain, interface=None) -> dict:
                 q[k] = p[k]
         if isinstance(p.get("multiline"), bool):
             q["multiline"] = p["multiline"]
+        if p.get("media") in MEDIA_KINDS:                    # L9.363: a picker over the runner's own files
+            q.update(media=p["media"], value="", type="COMBO")
+            q.pop("options", None)
         params.append(q)
     return {"title": str(_conceal(plain).get("title") or "H2Vault"),
             "in": [sock(s) for s in iface.get("in") or [] if isinstance(s, dict)],
@@ -558,6 +581,37 @@ def public_interface(plain, interface=None) -> dict:
 
 
 # ── run time: the vault node's calls ────────────────────────────────────────────────────────────────────────
+
+def media_value(v, kind: str, label: str = "a control") -> str:
+    """L9.363: a media control's value must be a file of that kind in the runner's input folder - a plain name or a
+    sub-folder path inside it, never absolute, never '..', never an annotated (output/temp) path."""
+    import os
+    s = v if isinstance(v, str) else ""
+    bad = (not s or "\x00" in s or s.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", s) or "[" in s
+           or any(part == ".." for part in re.split(r"[\\/]", s)))
+    seq = _SEQ_PAT_RE.match(s.replace("\\", "/").rsplit("/", 1)[-1]) if kind == "video" else None
+    if seq and not s.lower().endswith(MEDIA_KINDS["image"]):
+        seq = None
+    if bad or not (s.lower().endswith(MEDIA_KINDS[kind]) or seq):
+        raise ConcealError(f"{label!r} needs a {kind} file from your input folder. Pick or upload one.")
+    try:
+        import folder_paths
+        root = os.path.realpath(folder_paths.get_input_directory())
+        full = os.path.realpath(os.path.join(root, s))
+    except Exception:  # noqa: BLE001 - outside ComfyUI (tests): the name checks above are all there is
+        return s
+    if os.path.commonpath([root, full]) != root:
+        raise ConcealError(f"{label!r}: that {kind} file is not in your input folder. Pick or upload one.")
+    if seq:                                   # an image sequence: its folder must hold at least one frame of it
+        folder, n = os.path.dirname(full), len(seq[2])
+        frame = re.compile(re.escape(seq[1]) + r"\d{" + str(n) + r"}" + re.escape(seq[3]) + "$")
+        ok = os.path.isdir(folder) and any(frame.match(f) for f in os.listdir(folder))
+    else:
+        ok = os.path.isfile(full)
+    if not ok:
+        raise ConcealError(f"{label!r}: that {kind} file is not in your input folder. Pick or upload one.")
+    return s
+
 
 def resolve_params(plain, params: dict) -> dict:
     """Control values from the Recipient -> the values the inside receives. Aliases resolve here, server-side."""
@@ -576,6 +630,9 @@ def resolve_params(plain, params: dict) -> dict:
     names = {str(p.get("key")): str(p.get("name") or "a control")
              for p in (_iface(plain).get("params") or []) if isinstance(p, dict)}
     out = dict(params)
+    for q in (_iface(plain).get("params") or []):
+        if isinstance(q, dict) and q.get("media") in MEDIA_KINDS and str(q.get("key")) in out:
+            out[str(q["key"])] = media_value(out[str(q["key"])], q["media"], names.get(str(q["key"]), "a control"))
     for key, table in _aliases(plain).items():
         if key not in out:
             continue

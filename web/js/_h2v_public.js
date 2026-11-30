@@ -2,7 +2,8 @@
 // hold it. One whitelist for everything that shows or stores it: the recipient's vault node (_h2v_conceal.js), the
 // author's "Preview as recipient" pane and the saved workflow. Pure: no DOM, no ComfyUI import (tests run it in node).
 
-const PARAM_FIELDS = ["key", "name", "type", "value", "options", "min", "max", "step", "multiline"];
+const PARAM_FIELDS = ["key", "name", "type", "value", "options", "min", "max", "step", "multiline", "media"];
+const MEDIA = new Set(["video", "image", "audio"]);
 const SCALAR = (v) => ["string", "number", "boolean"].includes(typeof v);
 
 /** The public half, re-whitelisted in the browser: a malformed or tampered workflow cannot make the renderer show
@@ -17,6 +18,8 @@ export function whitelistPublic(pub) {
       if (f === "options") { if (Array.isArray(x.options)) q.options = x.options.filter(SCALAR); }
       else if (f === "value" ? (x.value == null || SCALAR(x.value)) : SCALAR(x[f])) q[f] = x[f];
     }
+    if ("media" in q && !MEDIA.has(q.media)) delete q.media;
+    if (q.media) delete q.options;              // L9.363: a picker never carries file names
     q.key = String(q.key ?? "");
     q.name = String(q.name ?? q.key);
     return q;
@@ -39,6 +42,7 @@ export function previewModel(pub) {
     outputs: p.out.map((s) => s.name),
     controls: p.params.map((q) => {
       const t = String(q.type || "").toUpperCase();
+      if (q.media) return { label: q.name, kind: "file", media: q.media, value: "" };
       if (Array.isArray(q.options) && q.options.length) {
         return { label: q.name, kind: "choice", value: q.value ?? q.options[0], choices: q.options.length };
       }

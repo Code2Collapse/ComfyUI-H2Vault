@@ -789,6 +789,50 @@ def install_missing(body: dict) -> dict:
     return {"ok": True, **out, "unknown_classes": unknown}
 
 
+_MEDIA_LIST_MAX = 5000
+
+
+def media_files(body: dict) -> dict:
+    """L9.363: the files of one kind (video / image / audio) in THIS machine's input folder, for a vault's media
+    picker. Only the runner's own files - nothing from inside a vault. Top level + one sub-folder level, newest first,
+    capped (no deep walk in a request handler)."""
+    from .concealment import MEDIA_KINDS
+    kind = str(body.get("kind") or "")
+    if kind not in MEDIA_KINDS:
+        return {"ok": False, "error": "Unknown file kind."}
+    import folder_paths
+    from pathlib import Path
+    root = Path(folder_paths.get_input_directory())
+    exts = MEDIA_KINDS[kind]
+    from .concealment import MEDIA_KINDS as _K, SEQ_RE
+    found = []
+    try:
+        for e in os.scandir(root):
+            if e.is_file() and e.name.lower().endswith(exts):
+                found.append((e.stat().st_mtime, e.name))
+            elif e.is_dir() and not e.name.startswith("."):
+                seqs: dict = {}
+                for f in os.scandir(e.path):
+                    if not f.is_file():
+                        continue
+                    if f.name.lower().endswith(exts):
+                        found.append((f.stat().st_mtime, f"{e.name}/{f.name}"))
+                    elif kind == "video" and f.name.lower().endswith(_K["image"]):
+                        # an image sequence plays as a video (Load Video (C2C) "name.####.png")
+                        m = SEQ_RE.match(f.name)
+                        if m:
+                            pat = f"{e.name}/{m[1]}{'#' * len(m[2])}{m[3]}"
+                            n, t = seqs.get(pat, (0, 0.0))
+                            seqs[pat] = (n + 1, max(t, f.stat().st_mtime))
+                found += [(t, pat) for pat, (n, t) in seqs.items() if n >= 2]
+            if len(found) >= _MEDIA_LIST_MAX:
+                break
+    except OSError:
+        return {"ok": True, "files": []}
+    found.sort(reverse=True)
+    return {"ok": True, "files": [n for _t, n in found]}
+
+
 def access_cancel(body: dict) -> dict:
     with _lock:
         s = _EDITS.get(str(body.get("access_token") or ""))
@@ -1478,6 +1522,7 @@ def register_routes(server) -> None:
             _sanitized_failure(exc)
             return web.json_response({"ok": False, "error": _GENERIC_FAILURE}, status=500)
 
+    routes.post("/h2vault/vault/media")(wrap(media_files))     # L9.363: the runner's own input files of one kind
     routes.post("/h2vault/vault/missing")(wrap(missing))
     routes.post("/h2vault/vault/provision/plan")(wrap(provision_plan, local_only="Preparing a vault"))
     routes.post("/h2vault/vault/provision/start")(wrap(provision_start, local_only="Preparing a vault"))

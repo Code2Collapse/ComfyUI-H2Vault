@@ -19,6 +19,7 @@ export const ROLES = Object.freeze([
   { id: "denoise", title: "Denoise" },
   { id: "size", title: "Sizes" },
   { id: "prompt", title: "Prompts" },
+  { id: "media", title: "Input files (video, image, audio)" },   // L9.363: the runner picks their own
   { id: "model", title: "Model choices" },
   { id: "other", title: "Other settings" },
 ]);
@@ -38,6 +39,26 @@ const TYPE_LABEL = { IMAGE: "Image", LATENT: "Latent", MASK: "Mask", CONDITIONIN
   VIDEO: "Video", INT: "Number", FLOAT: "Number", STRING: "Text", BOOLEAN: "Switch" };
 
 const isFile = (v) => typeof v === "string" && FILE_RE.test(v);
+// L9.363: a picker over the RUNNER's input folder (Load Video / Load Image / Load Audio, of any pack) is a "media"
+// control: it publishes no file names and the runner picks or uploads their own file.
+const MEDIA_EXT = {
+  video: /\.(mp4|mov|webm|mkv|avi|m4v|gif|mpg|mpeg|wmv|flv)$/i,
+  image: /\.(png|jpe?g|webp|bmp|tiff?|exr)$/i,
+  audio: /\.(wav|mp3|flac|ogg|m4a|aac|opus)$/i,
+};
+/** "video" | "image" | "audio" for a file picker over the input folder, else null. */
+export function mediaKindOf(spec = {}, value) {
+  if (spec.type !== "COMBO") return null;
+  if (spec.video_upload) return "video";
+  if (spec.audio_upload) return "audio";
+  if (spec.image_upload) return "image";
+  const up = String(spec.upload || "").toLowerCase();
+  if (up === "video" || up === "image" || up === "audio") return up;
+  const sample = [value, ...(spec.options || [])].filter((v) => typeof v === "string");
+  for (const kind of ["video", "audio"]) if (sample.some((v) => MEDIA_EXT[kind].test(v))) return kind;
+  if (sample.some((v) => /#{2,9}\.[a-z0-9]+$/i.test(v))) return "video";   // an image sequence "name.####.png"
+  return null;
+}
 const humanize = (s) => { const t = String(s).replace(/_+/g, " ").trim(); return t.charAt(0).toUpperCase() + t.slice(1); };
 const typeLabel = (t, kind = "out") => (String(t ?? "*").trim() === "*" || !String(t ?? "").trim() ?
   (kind === "in" ? "Input" : "Output") :                        // a wildcard socket: never the name "*"
@@ -111,16 +132,19 @@ export function inventory(nodes, { defOf = () => null, promoted = null } = {}) {
       const spec = specOf(def, w.name, w);
       const value = promoted?.has(`${n.id}:${w.name}`) ? promoted.get(`${n.id}:${w.name}`) : w.value;
       if (!VALUE_TYPES.has(spec.type)) continue;
-      const role = roleOf(w.name, value, spec);
+      const media = mediaKindOf(spec, value);
+      const role = media ? "media" : roleOf(w.name, value, spec);
       let label;
       if (role === "prompt") label = feedsNegative(n, byId) ? "Negative prompt" : "Prompt";
       else if (role === "size") label = humanize(w.name);
       else if (role === "model") label = "Model";
       else if (role === "other") label = humanize(w.name);
+      else if (role === "media") label = TYPE_LABEL[media.toUpperCase()];
       else label = ROLES.find((r) => r.id === role).title;
       const c = { id: `${n.id}:${w.name}`, node: String(n.id), nodeTitle: String(n.title || n.type || ""),
         input: w.name, role, label, type: role === "model" ? "COMBO" : spec.type, value,
-        selected: DEFAULT_ROLES.has(role) };
+        selected: DEFAULT_ROLES.has(role) || role === "media" };
+      if (role === "media") { c.media = media; c.type = "COMBO"; out.push(c); continue; }   // no file names
       if (spec.type === "COMBO") c.options = (spec.options || []).slice();
       Object.assign(c, pick(spec));
       if (spec.type === "STRING" && (spec.multiline || role === "prompt")) c.multiline = true;
@@ -229,7 +253,11 @@ export function buildConceal(inv, { title = "", sockets = [], previews = [] } = 
     if (!label) { problems.push("Every exposed control needs a name - one is empty."); continue; }
     const key = `c${i++}`;
     const entry = { key, node: String(c.node), input: String(c.input), name: label, type: c.type };
-    if (c.role === "model") {
+    if (c.role === "media") {
+      entry.type = "COMBO";
+      entry.media = c.media;
+      entry.value = "";
+    } else if (c.role === "model") {
       const rows = (c.aliases || []).map((a) => ({ label: String(a.label || "").trim(), value: a.value }));
       if (!rows.length) { problems.push(`"${label}" needs at least one choice.`); continue; }
       if (rows.some((a) => !a.label)) problems.push(`"${label}": every choice needs a name.`);

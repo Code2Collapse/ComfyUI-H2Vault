@@ -8,6 +8,7 @@
 // Imported module ("_" prefix): it registers no extension. Used by the vault front end, the author's "Preview as
 // recipient" pane (renderPreview) and the live demo fixture. The whitelist itself lives in _h2v_public.js.
 import { app } from "../../scripts/app.js";
+import { api } from "../../scripts/api.js";
 import { ComfyWidgets } from "../../scripts/widgets.js";
 import { previewModel, whitelistPublic } from "./_h2v_public.js";
 import { el } from "./_h2v_ui.js";
@@ -22,7 +23,48 @@ function hide(w) {
   w.options = { ...(w.options || {}), hidden: true };
 }
 
+const ACCEPT = { video: "video/*,.mkv,.avi,.gif", image: "image/*,.exr", audio: "audio/*" };
+
+/** L9.363: a media control - a picker over the RUNNER's own input folder plus an upload button (core's
+ *  /upload/image route stores any file in the input folder). The list comes from /h2vault/vault/media. */
+function makeMediaWidget(node, p) {
+  const name = `p_${p.key}`;
+  const w = node.addWidget("combo", name, "", () => {}, { values: [] });
+  w.label = p.name;
+  const refresh = async (pick) => {
+    try {
+      const r = await api.fetchApi("/h2vault/vault/media", { method: "POST",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind: p.media }) });
+      const files = (await r.json()).files || [];
+      w.options.values = files;
+      if (pick) w.value = pick;
+      else if (!files.includes(w.value)) w.value = files[0] ?? "";
+      node.setDirtyCanvas?.(true, true);
+    } catch (_) { /* the picker stays as it is; the run says what is missing */ }
+  };
+  const up = node.addWidget("button", `${name}__upload`, null, () => {
+    const input = Object.assign(document.createElement("input"), { type: "file", accept: ACCEPT[p.media] || "" });
+    input.onchange = async () => {
+      const f = input.files?.[0];
+      if (!f) return;
+      const body = new FormData();
+      body.append("image", f);                       // core's field name for every upload kind
+      try {
+        const r = await api.fetchApi("/upload/image", { method: "POST", body });
+        const d = await r.json();
+        await refresh(d.subfolder ? `${d.subfolder}/${d.name}` : d.name);
+      } catch (_) { /* upload refused: the list is unchanged */ }
+    };
+    input.click();
+  });
+  up.label = `Upload ${p.media}…`;
+  up.serialize = false;                            // fe 1.53 restores by position: a button must not take a slot
+  refresh();
+  return w;
+}
+
 function makeWidget(node, p) {
+  if (p.media) return makeMediaWidget(node, p);
   const name = `p_${p.key}`;
   const t = String(p.type || "").toUpperCase();
   const opts = {};
@@ -68,7 +110,7 @@ export function serverPublic(data) {
  *  which is also what the workflow keeps in `properties.h2vault_public`. */
 export function renderConcealedVault(node, pub) {
   const p = whitelistPublic(pub);
-  const wanted = new Set(p.params.map((q) => `p_${q.key}`));
+  const wanted = new Set(p.params.flatMap((q) => (q.media ? [`p_${q.key}`, `p_${q.key}__upload`] : [`p_${q.key}`])));
   for (const w of node.widgets || []) if (!wanted.has(w.name)) hide(w);
   for (const q of p.params) if (!node.widgets?.some((w) => w.name === `p_${q.key}`)) makeWidget(node, q);
   p.out.forEach((o, j) => {
