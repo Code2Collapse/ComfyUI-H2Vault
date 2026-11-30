@@ -2,10 +2,14 @@
 what they are (owner 2026-11-23; design docs/h2vault/V7_concealed_provisioning.md in the workspace).
 
 The vault payload (inside the encryption) may carry a model manifest: [{folder, file, url, sha256, size}]. On the
-recipient's machine a missing file is fetched over public HTTPS into ``models/<folder>/h2v/<sha256>.<ext>`` - the
-full SHA-256 as the name, so the file name on disk tells nothing - resumed from a ``.part`` file, capped at the
-declared size and verified against the SHA-256 before it is renamed into place. When the vault runs, an inner loader
-input that names a manifest file absent under its own name is rewritten to that hash name (server side, never shown).
+recipient's machine a missing file is fetched over public HTTPS and ENCRYPTED AS IT ARRIVES (L9.359,
+model_store.py) into ONE store ``models/.h2v/<opaque id>.h2m`` - the id is an HMAC of the SHA-256 under a secret store
+key, so neither folder, name nor a public hash identifies the model, and no plaintext byte is ever on disk - resumed
+from a ``.part`` file on 1 MiB record boundaries, capped at the declared size and verified against the SHA-256 before
+it is renamed into place. Plaintext copies left by older versions (``models/<folder>/h2v/<sha256>.<ext>``) are
+verified, encrypted into the store and deleted. When the vault runs, an inner loader input that names a manifest file
+absent under its own name is rewritten to an opaque token that the wrapped folder_paths / load_torch_file resolve
+(server side, never shown).
 Everything the browser learns is a count, a byte total, a percentage or a plain-English refusal.
 
 Network: every hop (the first request and at most 5 redirects) resolves its host ONCE, refuses unless every address
@@ -39,6 +43,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Callable, Optional
+
+from . import model_store
 
 HASH_DIR = "h2v"
 CHUNK = 1 << 20
@@ -142,8 +148,14 @@ def _legacy_name(e: dict) -> str:
     return f"{e['sha256'][:_LEGACY_HEX]}{_ext(e)}"
 
 
-def hashed_path(e: dict) -> Path:
+def _plain_copy_path(e: dict) -> Path:
+    """Where a pre-L9.359 version kept a PLAINTEXT copy (models/<folder>/h2v/<sha256>.<ext>); migrated, then removed."""
     return _folder_root(e["folder"]) / HASH_DIR / hashed_name(e)
+
+
+def hashed_path(e: dict) -> Path:
+    """L9.359: the encrypted store file (models/.h2v/<opaque id>.h2m) - the name reveals neither folder nor hash."""
+    return model_store.final_path(_folder_root(e["folder"]), e["sha256"])
 
 
 def _present_own_name(e: dict) -> bool:
@@ -222,30 +234,31 @@ def _verified(p: Path, e: dict) -> bool:
 
 
 def _verified_target(e: dict) -> Optional[Path]:
-    """The verified copy of e (full name; a valid legacy copy is renamed to it first), or None."""
+    """The encrypted store file of e, or None. A store file exists only after its SHA-256 was checked while it was
+    written (and AES-GCM authenticates every record at load). A plaintext copy left by an older version (full- or
+    20-hex-named) is verified, encrypted into the store and then deleted (L9.359)."""
     target = hashed_path(e)
-    if _verified(target, e):
+    if target.is_file():
         return target
-    legacy = target.with_name(_legacy_name(e))
-    if not _verified(legacy, e):
-        return None
-    try:
-        os.replace(legacy, target)
-    except OSError:                          # in use, or another worker moved it first
-        if _verified(target, e):
+    plain = _plain_copy_path(e)
+    for legacy in (plain, plain.with_name(_legacy_name(e))):
+        if _verified(legacy, e):
+            try:
+                model_store.seal_file(legacy, target, e["sha256"])
+            except (model_store.StoreError, OSError):
+                return None
+            _discard(legacy)
             return target
-        return legacy if legacy.is_file() else None
-    try:
-        os.replace(_stamp_path(legacy), _stamp_path(target))      # rename keeps mtime_ns, so the stamp stays valid
-    except OSError:
-        pass
-    return target
+    return None
 
 
 def _candidate_present(e: dict) -> bool:
-    """Cheap (no hashing; plan/is_missing run on the event loop): a full- or legacy-named copy of the right size."""
-    target = hashed_path(e)
-    for p in (target, target.with_name(_legacy_name(e))):
+    """Cheap (no hashing; plan/is_missing run on the event loop): the store file, or an old plaintext copy of the
+    right size (migrated when the vault next runs)."""
+    if hashed_path(e).is_file():
+        return True
+    plain = _plain_copy_path(e)
+    for p in (plain, plain.with_name(_legacy_name(e))):
         try:
             st = os.stat(p)
         except OSError:
@@ -624,12 +637,15 @@ def _hash_part(part: Path, n: int, h) -> None:
             left -= len(chunk)
 
 
-def _finish(part: Path, target: Path, e: dict, digest: str) -> Path:
+def _finish(part: Path, target: Path, e: dict, digest: str, writer=None) -> Path:
     if digest != e["sha256"]:
+        if writer is not None:
+            writer.close()
         _discard(part)
         raise ProvisionError("A downloaded model did not match the vault's checksum; it was removed.")
+    if writer is not None:
+        writer.close_final()
     os.replace(part, target)
-    _write_stamp(target, e)
     return target
 
 
@@ -644,8 +660,11 @@ def _open_response(op, url: str, start: int):
 
 
 def _download(e: dict, target: Path, op, progress, cancelled) -> Path:
-    part = target.with_name(target.name + ".part")
-    start = _part_size(part)
+    """L9.359: every byte is encrypted as it arrives (model_store.SealWriter) - no plaintext is ever on disk."""
+    oid = model_store.opaque_id(e["sha256"])
+    part = model_store.part_path(target)
+    _part_size(part)                                    # refuses a symlink / non-regular .part
+    start = model_store.part_plain_len(part, oid)
     if start > e["size"]:
         _discard(part)
         start = 0
@@ -656,9 +675,15 @@ def _download(e: dict, target: Path, op, progress, cancelled) -> Path:
             if not (start and code == 416):
                 start = _accepted_start(resp, code, start, e, part)
                 h = hashlib.sha256()
-                _hash_part(part, start, h)
+                if start:
+                    try:
+                        model_store.hash_part(part, oid, h)
+                    except model_store.StoreError:
+                        _discard(part)
+                        raise ProvisionError("A partial model download was damaged; it was removed. "
+                                             "Try again.") from None
                 written = start
-                with _open_part(part, append=bool(start)) as fh:
+                with model_store.SealWriter(part, oid, append=bool(start), start=start) as fh:
                     while True:
                         if cancelled is not None and cancelled():
                             raise ProvisionError(_CANCELLED)
@@ -678,13 +703,20 @@ def _download(e: dict, target: Path, op, progress, cancelled) -> Path:
                         h.update(chunk)
                         if progress is not None:
                             progress(len(chunk))
-                if written < e["size"]:
-                    raise ProvisionError("The download stopped before it was complete. Try again later; it "
-                                         "continues where it stopped.")
-                return _finish(part, target, e, h.hexdigest())
-        # 416 on a resume: nothing after `start` - the part may already be the whole file
-        if start == e["size"] and _sha256_file(part) == e["sha256"]:
-            return _finish(part, target, e, e["sha256"])
+                    if written < e["size"]:
+                        raise ProvisionError("The download stopped before it was complete. Try again later; it "
+                                             "continues where it stopped.")
+                    return _finish(part, target, e, h.hexdigest(), writer=fh)
+        # 416 on a resume: nothing after `start` - the part may already hold the whole file (no final record yet)
+        if start == e["size"]:
+            h = hashlib.sha256()
+            try:
+                model_store.hash_part(part, oid, h)
+            except model_store.StoreError:
+                h = None
+            if h is not None and h.hexdigest() == e["sha256"]:
+                w = model_store.SealWriter(part, oid, append=True, start=start)
+                return _finish(part, target, e, e["sha256"], writer=w)
         _discard(part)
         start = 0
     raise ProvisionError("The download source refused to resume the download. Try again later.")
@@ -704,7 +736,7 @@ def fetch(e: dict, *, opener: Optional[Callable] = None, progress: Optional[Call
         return found
     target = hashed_path(e)
     target.parent.mkdir(parents=True, exist_ok=True)
-    with _hash_lock(target.parent, e["sha256"], cancelled):
+    with _hash_lock(target.parent, target.stem, cancelled):     # L9.359: the lock is named by the opaque id
         found = _verified_target(e)                     # another worker may have finished it meanwhile
         if found is not None:
             return found
@@ -723,7 +755,9 @@ def remap(graph: dict, plain) -> dict:
             except (ProvisionError, OSError):
                 continue
             if found is not None:
-                table[e["file"]] = f"{HASH_DIR}/{found.name}"
+                token = model_store.token_for(found, _ext(e))
+                model_store.register(e["folder"], token, found, _ext(e))
+                table[e["file"]] = token
     if not table:
         return graph
     g = copy.deepcopy(graph)
@@ -752,7 +786,7 @@ def _space_problem(missing: list) -> Optional[str]:
         except OSError:
             continue
         try:
-            have = os.lstat(root / HASH_DIR / (hashed_name(e) + ".part")).st_size
+            have = os.lstat(str(hashed_path(e)) + ".part").st_size
         except OSError:
             have = 0
         folder, remaining, total = need.get(dev, (root, 0, 0))
