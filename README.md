@@ -131,7 +131,8 @@ A vault can be sealed as **concealed**. Its author chooses the controls to expos
 encrypted payload:
 
 - The recipient's vault node shows the title, the socket labels and the exposed controls only. Model choices appear as
-  aliases ("Model A", "Model B"); the real file names are resolved on the server, inside the vault.
+  aliases ("Model A", "Model B"); the real file names are resolved on the server, inside the vault. Since 2026-12-01
+  the node is compact in Nodes 2.0 too: the vault's hidden data no longer leaves an empty band under the outputs.
 - Sealing refuses what would give the inside away: labels that name it, outputs that hand out a model / CLIP / VAE,
   and choice lists that show file names.
 - While a concealed vault runs, the server rewrites progress, results, history, job list and errors so they name only
