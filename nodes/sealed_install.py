@@ -28,7 +28,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from . import model_store, sealed_pack, secrets_store
+from . import model_store, sealed_pack, sealed_sign, secrets_store
 
 log = logging.getLogger("h2vault")
 EXT = ".h2p"
@@ -116,6 +116,9 @@ def install(want: list, *, git=None) -> dict[str, Any]:
             part = out.with_name(out.name + ".part")
             sealed_pack.seal_pack(str(src), str(part), pack_key(out.stem), strip_source=True)
             os.replace(part, out)
+            signer = sealed_sign.org_signing_key()          # L9.406: org build machines sign what they seal
+            if signer is not None:
+                sealed_sign.sign_file(str(out), signer)
             installed += 1
         except Exception as exc:  # noqa: BLE001 - the reason is the exception TYPE only (its text names paths)
             failed.append(f"a pack could not be sealed ({type(exc).__name__})")
@@ -138,12 +141,19 @@ def load_all(mappings: dict, display: dict) -> int:
         files = sorted(store_dir().glob("*" + EXT))
     except Exception:  # noqa: BLE001
         return 0
+    try:
+        org_pub = sealed_sign.org_public_key()
+    except (ValueError, OSError):
+        log.warning("H2Vault: the organization signing key is configured but unreadable - no sealed pack loads")
+        return 0
     added = 0
     for f in files:
         top = "h2v_pack_" + f.stem
         if top in _LOADED:
             continue
         try:
+            if org_pub is not None:                         # L9.406: signed packs only; unsigned = legacy, no key set
+                sealed_sign.require_signature(str(f), org_pub)
             sealed_pack.install_sealed_pack(str(f), pack_key(f.stem), top)
             mod = importlib.import_module(top)
         except Exception as exc:  # noqa: BLE001
