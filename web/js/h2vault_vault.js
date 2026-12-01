@@ -202,7 +202,9 @@ function hideWidget(w) {
   w.type = "hidden";
   w.hidden = true;
   w.computeSize = () => [0, -4];
-  w.options = { ...(w.options || {}), hidden: true };
+  w.options = w.options || {};                   // L9.368: in place, or Nodes 2.0 keeps drawing an empty row
+  w.options.hidden = true;
+  if (w.element) w.element.style.display = "none";
 }
 
 function promotedWidget(node, p) {

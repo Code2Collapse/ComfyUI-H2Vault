@@ -20,8 +20,24 @@ function hide(w) {
   w.type = "hidden";
   w.hidden = true;
   w.computeSize = () => [0, -4];
-  w.options = { ...(w.options || {}), hidden: true };
+  // L9.368: mutate options IN PLACE - Nodes 2.0's reactive snapshot holds the original object, so a replaced one
+  // was never seen and every hidden widget still drew an empty 24 px row (~80 px band under the outputs)
+  w.options = w.options || {};
+  w.options.hidden = true;
+  if (w.element) w.element.style.display = "none";
 }
+
+/** L9.368: Nodes 2.0 rebuilds a node's widget rows from a snapshot only when a widget is ADDED; after hiding on a node
+ *  that is already mounted, add and remove a throwaway widget so the hidden rows go (CNP _widget_visibility.js). */
+function nudgeVueRows(node) {
+  try {
+    if (!node?.id || !document.querySelector(`[data-node-id="${node.id}"]`)) return;
+    const t = node.addWidget("text", "__h2v_nudge", "", () => {});
+    const i = node.widgets.indexOf(t);
+    if (i >= 0) node.widgets.splice(i, 1);
+  } catch (_) { /* best effort: the next rebuild picks it up */ }
+}
+
 
 const ACCEPT = { video: "video/*,.mkv,.avi,.gif", image: "image/*,.exr", audio: "audio/*" };
 
@@ -122,6 +138,7 @@ export function renderConcealedVault(node, pub) {
   node.properties = node.properties || {};
   node.properties.h2vault_public = p;
   node.title = p.title;
+  nudgeVueRows(node);
   node.color = "#2d4a6b";
   node.bgcolor = "#1c2c40";
   const sz = node.computeSize?.();
