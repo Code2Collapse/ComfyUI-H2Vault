@@ -331,7 +331,12 @@ function updateStatusCard(node) {
   if (prep && vid) {
     card.update({ tone: prep.failed ? "warn" : "accent", title: prep.failed ? "Could not prepare this vault"
       : `Preparing this vault · ${prep.pct} %`, detail: prep.failed ? prep.failed : "Downloading what it needs",
-      meta: "What it downloads stays private", action: null });
+      meta: "What it downloads stays private",
+      // no dead end: a failed preparation can be retried, a running one cancelled (it resumes where it stopped)
+      action: prep.failed ? { label: "Try again", ariaLabel: "Try preparing this vault again",
+        onClick: () => { PREPARING.delete(vid); PROVISIONED.delete(vid); refreshCards(vid); autoProvision(node, { retry: true }); } }
+        : prep.token ? { label: "Cancel", ariaLabel: "Cancel the downloads of this vault",
+          onClick: () => { post("/h2vault/vault/provision/cancel", { token: prep.token }); } } : null });
     return;
   }
   const running = phaseText(node);
@@ -1845,10 +1850,10 @@ function provisionMode() {
   } catch (_) { return "auto"; }
 }
 
-async function autoProvision(v) {
+async function autoProvision(v, { retry = false } = {}) {
   const W = (name) => v.widgets?.find((w) => w.name === name);
   const vid = W("vault_id")?.value, payload = W("vault_payload")?.value;
-  const mode = provisionMode();
+  const mode = retry ? "ask_models_ok" : provisionMode();    // a "Try again" click is the user's consent
   if (!vid || !payload || mode === "never" || PROVISIONED.has(vid)) return;
   PROVISIONED.add(vid);
   const body = { payload, vault_id: vid, client_id: api.clientId };
@@ -1860,6 +1865,12 @@ async function autoProvision(v) {
       const r = await post("/h2vault/vault/install_missing", { ...body, consent: true });
       if (r.ok && r.data?.installed) toast(`Installed what this workflow needs (${r.data.installed} extension` +
         `${r.data.installed !== 1 ? "s" : ""}). Restart ComfyUI to load ${r.data.installed !== 1 ? "them" : "it"}.`);
+      else if (r.ok && r.data?.skipped && !r.data?.failed?.length) toast("What this workflow needs is already " +
+        "installed; restart ComfyUI to load it.");
+      else if (!r.ok || r.data?.failed?.length) {                // never silent: name the item, offer the fix
+        toast(`Some custom nodes this workflow needs could not be installed (${r.data?.error || r.data?.failed?.[0] ||
+          "unknown reason"}). Right-click the vault for "Install missing custom nodes", or ask its author.`, true);
+      }
     } else installMissing(v, { auto: true });
   }
   if (!s.models_missing) return;
@@ -1880,14 +1891,14 @@ async function autoProvision(v) {
   const st = await post("/h2vault/vault/provision/start", { ...body, consent: true });
   if (!st.ok) { toast(st.data?.error || "Could not prepare this vault.", true); return; }
   const token = st.data.token;
-  PREPARING.set(vid, { pct: 0 });
+  PREPARING.set(vid, { pct: 0, token });
   refreshCards(vid);
   const tick = async () => {
     const r = await post("/h2vault/vault/provision/status", { token });
     const d = r.data || {};
     const pct = d.total_bytes ? Math.min(100, Math.floor((100 * d.done_bytes) / d.total_bytes)) : 0;
     if (d.state === "running") {
-      PREPARING.set(vid, { pct });
+      PREPARING.set(vid, { pct, token });
       refreshCards(vid);
       setTimeout(tick, 2000);
       return;
@@ -1947,8 +1958,8 @@ async function installMissing(v, { auto = false } = {}) {
     if (!r.ok) lines.push(["danger", d.error || `Installing failed (${r.status}).`]);
     if (d.installed) lines.push(["ok", `Installed ${d.installed} pack${d.installed !== 1 ? "s" : ""}. Restart ComfyUI to ` +
       `load ${d.installed !== 1 ? "them" : "it"}, then run the workflow again.`]);
-    if (d.skipped) lines.push(["info", `${d.skipped} folder${d.skipped !== 1 ? "s" : ""} already existed and ` +
-      `${d.skipped !== 1 ? "were" : "was"} left as ${d.skipped !== 1 ? "they were" : "it was"}.`]);
+    if (d.skipped) lines.push(["info", `${d.skipped} pack${d.skipped !== 1 ? "s were" : " was"} already installed ` +
+      "(sealed). Restart ComfyUI to load it, then run the workflow again."]);
     for (const f of d.failed || []) lines.push(["danger", `Not installed: ${f}.`]);
     if (d.requirements?.note) lines.push(["info", `Their Python requirements: ${d.requirements.note}.`]);
     if (!lines.length) lines.push(["info", "Nothing was installed."]);
@@ -2554,6 +2565,13 @@ function protectWholeWorkflow() {
 
 app.registerExtension({
   name: "H2Vault.Vault",
+  settings: [{                                  // read by provisionMode(); was never registered (always "auto")
+    id: PROVISION_SETTING, category: ["H2Vault", "Vault", "Downloads"],
+    name: "When a vault needs models or custom nodes",
+    type: "combo", defaultValue: "auto", options: ["auto", "ask", "never"],
+    tooltip: "auto: download / install in the background when the workflow opens. ask: show what is needed and " +
+      "wait for your click. never: do nothing (a run then says what is missing).",
+  }],
   commands: [
     { id: "h2vault.protect.sealed", label: "H2Vault: Protect selection (sealed, authorized installations)",
       icon: "pi pi-lock", function: () => lockSelection(app.canvas, "sealed_installs") },

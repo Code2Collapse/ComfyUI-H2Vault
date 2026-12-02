@@ -399,3 +399,11 @@ said. Live captions never name a node or an extension. Nothing of the viewer is 
 *Frame* are released when closed. Concealed vaults show only the previews their author ticked, saved under H2Vault's
 own neutral file prefix. Kinds the panel cannot show (anything that is not an image, video, audio or text) are named by
 label and counted, never dropped silently.
+
+## Downloads and installs (2026-12-02)
+
+- New setting **H2Vault › Vault › Downloads**: when a vault needs models or custom nodes - `auto` (default, as before), `ask` (show the Prepare dialog first) or `never`.
+- A running download shows **Cancel** (the partial file is kept and resumes); a failed one shows **Try again** without reloading the page.
+- A failed custom-node install now says why; an already installed pack says to restart ComfyUI.
+- Two vaults needing the same pack no longer install it twice at once (which could corrupt it).
+- Preparing a vault no longer blocks the server while it scans model folders.

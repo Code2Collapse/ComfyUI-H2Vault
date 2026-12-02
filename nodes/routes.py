@@ -1524,8 +1524,8 @@ def register_routes(server) -> None:
 
     routes.post("/h2vault/vault/media")(wrap(media_files))     # L9.363: the runner's own input files of one kind
     routes.post("/h2vault/vault/missing")(wrap(missing))
-    routes.post("/h2vault/vault/provision/plan")(wrap(provision_plan, local_only="Preparing a vault"))
-    routes.post("/h2vault/vault/provision/start")(wrap(provision_start, local_only="Preparing a vault"))
+    routes.post("/h2vault/vault/provision/plan")(wrap(provision_plan, offload=True, local_only="Preparing a vault"))
+    routes.post("/h2vault/vault/provision/start")(wrap(provision_start, offload=True, local_only="Preparing a vault"))
     routes.post("/h2vault/vault/provision/status")(wrap(provision_status, local_only="Preparing a vault"))
     routes.post("/h2vault/vault/provision/cancel")(wrap(provision_cancel, local_only="Preparing a vault"))
     routes.post("/h2vault/vault/install_missing")(install_handler)

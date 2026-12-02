@@ -25,6 +25,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +35,7 @@ log = logging.getLogger("h2vault")
 EXT = ".h2p"
 SEALED_CLASSES: set = set()
 _LOADED: set = set()
+_INSTALL_LOCK = threading.Lock()        # audit 2026-12-02: two auto-installs of one pack shared one <id>.h2p.part
 
 
 def store_dir() -> Path:
@@ -89,6 +91,11 @@ def install(want: list, *, git=None) -> dict[str, Any]:
     if len(want) > P.MAX_PACKS:
         return {"installed": 0, "failed": [f"more than {P.MAX_PACKS} packs - ask the vault's author"],
                 "restart": False}
+    with _INSTALL_LOCK:
+        return _install_locked(want, git, P)
+
+
+def _install_locked(want: list, git, P) -> dict[str, Any]:
     installed = skipped = reqs = extras = 0
     failed: list = []
     for p in want:
