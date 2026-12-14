@@ -307,6 +307,9 @@ ComfyUI Settings > H2Vault:
 Environment variables: `H2VAULT_NATIVE=off` stops vaults from running; `H2VAULT_INSTALL=off` turns off the consent
 install; `H2VAULT_SECRETS_BACKEND=file` keeps secrets in the encrypted file instead of the OS store;
 `H2VAULT_SECRETS_PASSPHRASE` sets that file's passphrase.
+New encrypted files derive their key with Argon2id; older files (PBKDF2) keep working unchanged, and
+`secrets_store.migrate_file_kdf()` upgrades one on request. Writes to the file hold a cross-process lock, so two
+ComfyUI processes sharing one user folder do not lose each other's secrets.
 
 ## Using it next to ComfyUI-CustomNodePacks (C2C Vault)
 
