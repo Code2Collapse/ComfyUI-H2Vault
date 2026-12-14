@@ -1147,7 +1147,10 @@ async function enrolDialog(manageToken = null, label = "") {
     if (codes.length && !saved.checked) { d.notice("danger", "Confirm that you saved the recovery codes first."); saved.focus(); return; }
     if (!/^\d{6}$/.test(code.value())) { d.notice("danger", "Type the 6-digit code your app shows now."); code.input.focus(); return; }
     d.setBusy(true, "Confirming…");
-    const r = await post("/h2vault/2fa/enrol/confirm", { code: code.value(), recovery_saved: !codes.length || saved.checked });
+    const r = await post("/h2vault/2fa/enrol/confirm", {
+      code: code.value(), recovery_saved: !codes.length || saved.checked,
+      enrol_token: data.enrol_token || "",
+    });
     if (r.ok) {
       d.close(true);
       toast(`"${data.label || "Authenticator app"}" is set up. A code works once: the next sign-in needs the next code.`,
