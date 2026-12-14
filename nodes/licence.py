@@ -411,13 +411,19 @@ def clock_last_seen_strict() -> Optional[float]:
     return _parse_clock(_ss().get_strict(SCOPE_CLOCK, "last_seen"))
 
 
-def record_run(lid: str, now: Optional[float] = None) -> dict:
-    """One real run of a licensed vault on this installation (cached re-queues never get here)."""
+def record_run(lid: str, now: Optional[float] = None, *, limit: Optional[int] = None) -> dict:
+    """One real run of a licensed vault on this installation (cached re-queues never get here). `limit` (the
+    licence's run count): checked again inside the atomic update, so two processes that both passed policy() cannot
+    both count past it (L9.344 r3) - LicenceError, nothing written."""
     now = int(now if now is not None else time.time())
     out = {}
 
     def bump(raw):                                             # unreadable / damaged count -> raise, no restart
         runs = _parse_usage(raw, str(lid))["runs"]
+        if limit is not None and runs >= int(limit):
+            n = int(limit)
+            raise LicenceError(f"Your licence allowed {n} run{'s' if n != 1 else ''} of this workflow and all have "
+                               "been used. Ask its author for a new one.")
         out.update(runs=runs + 1, last_seen=now)
         return json.dumps(out, separators=(",", ":"))
 

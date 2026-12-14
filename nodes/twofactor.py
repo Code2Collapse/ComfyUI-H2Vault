@@ -592,6 +592,9 @@ def _codes_for(recovery: str) -> list:
     return []
 
 
+_SET_UP_MEANWHILE = ("A second factor was set up meanwhile. Start again (it now needs one of your methods).")
+
+
 def begin_enrolment(account: str = "ComfyUI vault", label: str = "", add: bool = False,
                     recovery: str = "auto") -> dict:
     """A new secret (+ recovery codes per `recovery`, see _codes_for), shown ONCE; active only after
@@ -611,6 +614,8 @@ def begin_enrolment(account: str = "ComfyUI vault", label: str = "", add: bool =
         if label and _label_taken(label, auths):
             raise PermissionError(f"Another authenticator is already called '{label}'. Choose another name.")
         label = label or _default_label(auths)
+        if _pending and _pending.get("open") and any_enrolled():  # begun with no proof, a method exists now:
+            _pending.clear()                                  # never hand that secret to a proven caller (L9.344 r3)
         if _pending and time.time() - _pending.get("at", 0) <= 15 * 60:
             secret = _pending["secret"]                      # same setup while it is pending (QR <-> key)
             if _pending.get("recovery_mode", "auto") != recovery:
@@ -856,7 +861,9 @@ def _use_recovery(code: str) -> Optional[int]:
 
 
 # ── backup password ─────────────────────────────────────────────────────────────────────────────────────────────
-def set_backup_password(secret: str) -> None:
+def set_backup_password(secret: str, *, first_setup: bool = False) -> None:
+    """`first_setup`: the caller let this through without a proof because nothing was set up; refused (PermissionError)
+    when a method exists by the time it is written (L9.344 r3: check-then-write race)."""
     secret = str(secret or "")
     if len(secret) < BACKUP_PASSWORD_MIN:
         raise ValueError(f"Choose a backup password of at least {BACKUP_PASSWORD_MIN} characters.")
@@ -864,6 +871,8 @@ def set_backup_password(secret: str) -> None:
         raise ValueError("That backup password is too long (at most 1024 characters).")
     salt, kdf = os.urandom(16), dict(PASSWORD_KDF)
     with _lock:
+        if first_setup and any_enrolled():
+            raise PermissionError(_SET_UP_MEANWHILE)
         vault_store.put(_BACKUP_PW, json.dumps({"v": 1, "salt": base64.b64encode(salt).decode("ascii"), "kdf": kdf,
                                                 "hash": _scrypt(secret, salt, kdf).hex()}))
 
@@ -972,7 +981,8 @@ def passkey_register_begin(rp_id: str, label: str = "", kind: str = "any") -> di
         "attestation": "none", "timeout": CHALLENGE_SECONDS * 1000}}
 
 
-def passkey_register_finish(challenge_id: str, credential: dict, origins) -> dict:
+def passkey_register_finish(challenge_id: str, credential: dict, origins, *, first_setup: bool = False) -> dict:
+    """`first_setup`: as set_backup_password (no proof was checked; refused once a method exists, L9.344 r3)."""
     from .webauthn_min import unb64url, verify_registration
     c = _take_challenge(challenge_id, "create")
     resp = (credential or {}).get("response") or {}
@@ -988,6 +998,8 @@ def passkey_register_finish(challenge_id: str, credential: dict, origins) -> dic
             raise PermissionError("This passkey is already registered here.")
         return json.dumps(creds + [rec])
     with _lock:
+        if first_setup and any_enrolled():
+            raise PermissionError(_SET_UP_MEANWHILE)
         vault_store.update(_PASSKEYS, add)
     return _public_passkey(rec)
 

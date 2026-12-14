@@ -1324,12 +1324,13 @@ def tfa_overview(body: dict) -> dict:
 
 def tfa_backup_password_set(body: dict) -> dict:
     from . import twofactor
+    first = not twofactor.any_enrolled()                      # read BEFORE the check: rechecked at the write (r3)
     refused = _step_up(body, "backup_password")
     if refused:
         return refused
     try:
-        twofactor.set_backup_password(str(body.get("secret") or ""))
-    except ValueError as exc:
+        twofactor.set_backup_password(str(body.get("secret") or ""), first_setup=first)
+    except (ValueError, PermissionError) as exc:
         raise _BadRequest(str(exc)) from None
     return {"ok": True}
 
@@ -1359,12 +1360,13 @@ def tfa_passkey_register_begin(body: dict) -> dict:
 def tfa_passkey_register_finish(body: dict) -> dict:
     from . import twofactor
     from .webauthn_min import WebAuthnError
+    first = not twofactor.any_enrolled()                      # read BEFORE the check: rechecked at the write (r3)
     refused = _step_up(body, "passkey")
     if refused:
         return refused
     try:
         cred = twofactor.passkey_register_finish(str(body.get("challenge_id") or ""), body.get("credential") or {},
-                                                 body.get("_req_origins") or ())
+                                                 body.get("_req_origins") or (), first_setup=first)
     except (WebAuthnError, PermissionError) as exc:
         raise _BadRequest(str(exc)) from None
     return {"ok": True, "passkey": cred}

@@ -176,8 +176,12 @@ def open_licensed(payload: str, vault_id: str, now: Optional[float] = None) -> t
     return opened[lic["lid"]], lic
 
 
+_RUN_LIMITS: dict = {}                                     # licence id -> its run limit (None = unlimited)
+
+
 def _open_licensed(payload: str, vault_id: str) -> tuple:
     plain, lic = open_licensed(payload, vault_id)
+    _RUN_LIMITS[lic["lid"]] = lic.get("runs")                 # rechecked when the run is counted (L9.344 r3)
     return plain, lic["lid"]
 
 
@@ -497,7 +501,10 @@ class H2Vault_ProtectedSubgraph:
             previews.HUB.note_hidden_run(str(unique_id))
         if licence_id:                                         # V5: a real run of a Licensed vault (never a cache hit)
             from . import licence
-            licence.record_run(licence_id)
+            try:
+                licence.record_run(licence_id, limit=_RUN_LIMITS.get(licence_id))
+            except licence.LicenceError as exc:
+                raise RuntimeError(str(exc)) from None
         result += [None] * (len(self.RETURN_TYPES) - len(result))
         return {"result": tuple(result), "expand": graph}
 
