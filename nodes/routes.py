@@ -1459,6 +1459,28 @@ def _request_origin(body: dict, request) -> None:
         body["_req_host"] = _hostname_from_host_header(host)
 
 
+_NOT_AN_OBJECT = "The request body must be a JSON object."
+
+
+async def _json_object(request):
+    """L9.540: the POST body as a dict. Unreadable JSON stays {} (as before); valid JSON that is not an object
+    ([] / "x" / 3) -> None, which every caller answers with a 400 instead of failing later as a 500."""
+    if request.method != "POST":
+        return {}
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return {}
+    if body is None:
+        return {}
+    return body if isinstance(body, dict) else None
+
+
+def _bad_body():
+    from aiohttp import web
+    return web.json_response({"ok": False, "error": _NOT_AN_OBJECT}, status=400)
+
+
 def register_routes(server) -> None:
     from aiohttp import web
 
@@ -1476,13 +1498,11 @@ def register_routes(server) -> None:
                 refused = refuse_remote(request, local_only)
                 if refused is not None:
                     return refused
-            try:
-                body = await request.json() if request.method == "POST" else {}
-            except Exception:  # noqa: BLE001
-                body = {}
-            if isinstance(body, dict):
-                _request_origin(body, request)
-            phrase = local_when(body) if local_when and isinstance(body, dict) else None
+            body = await _json_object(request)
+            if body is None:
+                return _bad_body()
+            _request_origin(body, request)
+            phrase = local_when(body) if local_when else None
             if phrase:
                 refused = refuse_remote(request, phrase)
                 if refused is not None:
@@ -1522,10 +1542,9 @@ def register_routes(server) -> None:
         refused = refuse_remote(request, "Installing custom nodes")
         if refused is not None:
             return refused
-        try:
-            body = await request.json()
-        except Exception:  # noqa: BLE001
-            body = {}
+        body = await _json_object(request)
+        if body is None:
+            return _bad_body()
         try:
             out = await asyncio.get_running_loop().run_in_executor(None, install_missing, body)
             return web.json_response(out)
