@@ -1141,12 +1141,20 @@ def author_import(body: dict) -> dict:
     if L.ed25519_public(priv) != p["author_pub"]:
         raise _BadRequest(NOT_THIS_AUTHOR)
     backup = None
-    cur = L.current_author_key()                               # strict: an unreadable key is never replaced
-    if cur and cur != priv:
-        if not (body.get("replace") is True and body.get("confirm") == "replace"):
-            raise VaultError(L.OTHER_AUTHOR_KEY)
-        backup = L.backup_current_author(file_password)
-    L.store_author(priv)
+    replace_ok = body.get("replace") is True and body.get("confirm") == "replace"
+
+    def swap(raw):
+        # read, back up and store in ONE store update under licence._lock (L9.344 r1: no TOCTOU). The read is strict
+        # (an unreadable key raises before this runs); raising here writes nothing.
+        nonlocal backup
+        cur = base64.b64decode(raw) if raw else None
+        if cur and cur != priv:
+            if not replace_ok:
+                raise VaultError(L.OTHER_AUTHOR_KEY)
+            backup = L.write_author_backup(cur, file_password)
+        return base64.b64encode(priv).decode("ascii")
+    with L._lock:
+        L._ss().update(L.SCOPE_AUTHOR, L._AUTHOR_NAME, swap)
     return {"ok": True, "author": L.key_id(L.ed25519_public(priv)), "backup": backup.name if backup else None}
 
 

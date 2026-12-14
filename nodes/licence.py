@@ -71,6 +71,8 @@ OTHER_VERSION = ("The licences on this installation are for another copy of this
 CLOCK_BACK = ("Your computer's clock is earlier than the last time this workflow ran. Correct the clock and try "
               "again.")
 WRONG_FILE_PASSWORD = "Wrong password, or the file was changed."
+USAGE_UNREADABLE = ("This installation's licence records (run count or clock) cannot be read, so the licence cannot "
+                    "be checked. Restart ComfyUI; if it persists, ask the workflow's author for help.")
 OTHER_AUTHOR_KEY = ("This installation already has a different author key. Back it up first, then choose Replace.")
 
 _lock = threading.RLock()
@@ -367,25 +369,50 @@ def clock_last_seen() -> Optional[float]:
         return None
 
 
+def _parse_usage(raw, lid: str) -> dict:
+    """Strict: absent -> no runs; damaged (not JSON, not an object, bad count) -> SecretsUnavailable (L9.344 r1)."""
+    if not raw:
+        return {"runs": 0, "last_seen": None}
+    try:
+        u = json.loads(raw)
+        if not isinstance(u, dict):
+            raise ValueError("not an object")
+        return {"runs": int(u.get("runs") or 0), "last_seen": u.get("last_seen")}
+    except (ValueError, TypeError) as exc:
+        raise _ss().SecretsUnavailable(f"licence usage {lid} is damaged") from exc
+
+
+def _parse_clock(raw) -> Optional[float]:
+    if not raw:
+        return None
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise _ss().SecretsUnavailable("licence clock record is damaged") from exc
+
+
+def usage_strict(lid: str) -> dict:
+    """usage() for a decision (run limit): raises SecretsUnavailable when the count cannot be read."""
+    return _parse_usage(_ss().get_strict(SCOPE_USAGE, str(lid)), str(lid))
+
+
+def clock_last_seen_strict() -> Optional[float]:
+    """clock_last_seen() for a decision (clock rollback): raises SecretsUnavailable when it cannot be read."""
+    return _parse_clock(_ss().get_strict(SCOPE_CLOCK, "last_seen"))
+
+
 def record_run(lid: str, now: Optional[float] = None) -> dict:
     """One real run of a licensed vault on this installation (cached re-queues never get here)."""
     now = int(now if now is not None else time.time())
     out = {}
 
-    def bump(raw):                                             # unreadable count -> SecretsUnavailable, no restart
-        try:
-            u = json.loads(raw) if raw else {}
-        except ValueError as exc:
-            raise _ss().SecretsUnavailable(f"licence usage {lid} is damaged") from exc
-        runs = int(u.get("runs") or 0) if isinstance(u, dict) else 0
+    def bump(raw):                                             # unreadable / damaged count -> raise, no restart
+        runs = _parse_usage(raw, str(lid))["runs"]
         out.update(runs=runs + 1, last_seen=now)
         return json.dumps(out, separators=(",", ":"))
 
-    def clock(raw):
-        try:
-            last = float(raw) if raw else None
-        except ValueError:
-            last = None
+    def clock(raw):                                            # damaged clock -> raise, never reset to now
+        last = _parse_clock(raw)
         return str(now) if last is None or now > last else raw
     with _lock:                                                # each read-modify-write under the store lock
         _ss().update(SCOPE_USAGE, str(lid), bump)
@@ -405,9 +432,14 @@ def candidates(vault_id: str, *, author_pub: bytes, install_pub: bytes) -> list:
 
 
 def policy(lic: dict, now: Optional[float] = None) -> Optional[str]:
-    """check_policy with this installation's stored usage and clock."""
+    """check_policy with this installation's stored usage and clock. Strict (L9.344 r1): when the run count or the
+    clock record cannot be read the run is refused (USAGE_UNREADABLE) - a limit never fails open."""
     now = float(now if now is not None else time.time())
-    return check_policy(lic, now=now, used_runs=usage(lic["lid"])["runs"], last_seen=clock_last_seen())
+    try:
+        used, last = usage_strict(lic["lid"])["runs"], clock_last_seen_strict()
+    except _ss().SecretsUnavailable:
+        return USAGE_UNREADABLE
+    return check_policy(lic, now=now, used_runs=used, last_seen=last)
 
 
 def best_for_run(vault_id: str, *, author_pub: bytes, install_pub: bytes, now: Optional[float] = None,
@@ -544,11 +576,16 @@ def read_author_file(obj: Any, password: str) -> bytes:
 def backup_current_author(password: str) -> Optional[Path]:
     """Before a replace: the current author key, encrypted with `password`, as a dated file in the H2Vault user
     folder (review P1-4). -> its path, or None when there is no current key."""
-    from . import secrets_store
-
     priv = current_author_key()
     if priv is None:
         return None
+    return write_author_backup(priv, password)
+
+
+def write_author_backup(priv: bytes, password: str) -> Path:
+    """`priv` encrypted with `password` as a dated file in the H2Vault user folder. -> its path."""
+    from . import secrets_store
+
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     path = secrets_store._user_dir() / f"author-key-backup-{stamp}-{key_id(ed25519_public(priv))}.h2vauthor"
     path.write_text(json.dumps(_encrypt_author(priv, password), indent=1), encoding="utf-8")

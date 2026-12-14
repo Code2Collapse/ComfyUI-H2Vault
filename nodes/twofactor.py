@@ -46,6 +46,7 @@ import time
 from typing import Optional
 
 from . import store as vault_store
+from .secrets_store import SecretsUnavailable
 
 log = logging.getLogger("h2vault.twofactor")
 
@@ -152,13 +153,14 @@ def _auth_delete(aid: str) -> None:
 def _migrate_single_secret() -> None:
     """The first release kept ONE secret (`totp_secret` + `totp_last_step`): it becomes the first named app. Written
     before the old entries are removed, so an interruption never loses it."""
-    legacy = vault_store.get(_SECRET)
+    legacy = vault_store.get_strict(_SECRET)                  # unreadable -> raise, never "no legacy secret"
     if not legacy:
         return
+    raw_last = vault_store.get_strict(_LAST)
     try:
-        last = int(vault_store.get(_LAST) or "-1")
-    except ValueError:
-        last = -1
+        last = int(raw_last) if raw_last else -1
+    except ValueError as exc:                                  # a damaged step is never turned into -1 and deleted
+        raise SecretsUnavailable("the authenticator's last used time step is damaged") from exc
     _auth_save({"id": secrets.token_hex(6), "label": "Authenticator app", "secret": legacy, "last_step": last,
                 "created": 0, "last_used": 0})
     vault_store.delete(_SECRET)
@@ -172,10 +174,10 @@ def _authenticators() -> list:
         _migrate_single_secret()
         out = []
         for aid in _auth_ids():
-            try:
-                rec = json.loads(vault_store.get(_AUTH_PREFIX + aid) or "null")
-            except ValueError:
-                rec = None
+            try:                                               # strict (L9.344 r1): unreadable is not "no app"
+                rec = json.loads(vault_store.get_strict(_AUTH_PREFIX + aid) or "null")
+            except ValueError as exc:
+                raise SecretsUnavailable("an authenticator record is damaged") from exc
             if isinstance(rec, dict) and rec.get("secret"):
                 out.append({**rec, "id": aid})
         return out
@@ -233,9 +235,11 @@ def _passkeys() -> list:
 
 
 def methods_set_up() -> dict:
-    """{"totp": apps, "passkey": count, "backup_password": bool, "recovery": codes left} - never a secret."""
+    """{"totp": apps, "passkey": count, "backup_password": bool, "recovery": codes left} - never a secret. Every read
+    is strict (L9.344 r1): an unreadable entry raises SecretsUnavailable, never "not set up" - so check_manage, which
+    lets a first setup through without proof, fails closed instead of letting a method be overwritten."""
     return {"totp": len(_authenticators()), "passkey": len(_passkeys()),
-            "backup_password": bool(vault_store.get(_BACKUP_PW)), "recovery": recovery_codes_left()}
+            "backup_password": bool(vault_store.get_strict(_BACKUP_PW)), "recovery": recovery_codes_left()}
 
 
 def usable_methods() -> list:
@@ -728,24 +732,36 @@ def remove_totp(auth_id: Optional[str] = None) -> int:
 
 
 # ── recovery codes ──────────────────────────────────────────────────────────────────────────────────────────────
-def _recovery_load() -> dict:
-    raw = vault_store.get(_RECOVERY)
+def _parse_recovery(raw) -> dict:
+    """Strict (L9.344 r1): absent -> no codes; present but damaged -> SecretsUnavailable (never "0 left", which would
+    let an automatic new set replace codes that still exist)."""
+    if not raw:
+        return {"v": 2, "hashes": []}
     try:
-        data = json.loads(raw) if raw else None
-    except ValueError:
-        data = None
+        data = json.loads(raw)
+    except ValueError as exc:
+        raise SecretsUnavailable("the recovery codes are damaged") from exc
     if isinstance(data, list):                                 # before 0.3: unsalted SHA-256 hex digests
         return {"v": 1, "hashes": [str(h) for h in data]}
-    if isinstance(data, dict) and data.get("v") == 2:
+    if isinstance(data, dict) and data.get("v") == 2 and isinstance(data.get("hashes"), list):
         return data
-    return {"v": 2, "hashes": []}
+    raise SecretsUnavailable("the recovery codes are damaged")
+
+
+def _recovery_load() -> dict:
+    return _parse_recovery(vault_store.get_strict(_RECOVERY))
 
 
 def _store_recovery(codes: list) -> None:
     salt = os.urandom(16)
     kdf = dict(RECOVERY_KDF)
-    vault_store.put(_RECOVERY, json.dumps({"v": 2, "salt": base64.b64encode(salt).decode("ascii"), "kdf": kdf,
-                                           "hashes": [_scrypt(_norm_recovery(c), salt, kdf).hex() for c in codes]}))
+    new = json.dumps({"v": 2, "salt": base64.b64encode(salt).decode("ascii"), "kdf": kdf,
+                      "hashes": [_scrypt(_norm_recovery(c), salt, kdf).hex() for c in codes]})
+
+    def replace(raw):                                          # unreadable / damaged current set -> raise, no write
+        _parse_recovery(raw)
+        return new
+    vault_store.update(_RECOVERY, replace)
 
 
 def recovery_codes_left() -> int:
@@ -780,19 +796,42 @@ def _find_recovery(code: str):
     return None if hit is None else (data, hit)
 
 
+class _CommitRace(Exception):
+    """A factor was used up by another request (another process) between its check and its commit."""
+
+    def __init__(self, method: str, message: str):
+        super().__init__(message)
+        self.method, self.message = method, message
+
+
 def _consume_recovery(data: dict, hit: int) -> int:
+    """Use up the matching code: check and write in ONE store update (cross-process, L9.344 r1). Raises _CommitRace
+    when the code is gone meanwhile (another process used it) - a code never works twice."""
+    known = str(data["hashes"][hit])
+    left = {}
+
+    def use(raw):
+        cur = _parse_recovery(raw)
+        hashes = [str(h) for h in cur["hashes"]]
+        if known not in hashes or (cur["v"] == 2 and cur.get("salt") != data.get("salt")):
+            raise _CommitRace("recovery", "That recovery code was already used (each works once).")
+        hashes.remove(known)
+        left["n"] = len(hashes)
+        return json.dumps(hashes) if cur["v"] == 1 else json.dumps({**cur, "hashes": hashes})
+    vault_store.update(_RECOVERY, use)
     data["hashes"].pop(hit)
-    if data["v"] == 1:
-        vault_store.put(_RECOVERY, json.dumps(data["hashes"]))
-    else:
-        vault_store.put(_RECOVERY, json.dumps(data))
-    return len(data["hashes"])
+    return left["n"]
 
 
 def _use_recovery(code: str) -> Optional[int]:
     """Consume a matching recovery code -> codes left, or None."""
     found = _find_recovery(code)
-    return None if found is None else _consume_recovery(*found)
+    if found is None:
+        return None
+    try:
+        return _consume_recovery(*found)
+    except _CommitRace:
+        return None
 
 
 # ── backup password ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -814,7 +853,7 @@ def remove_backup_password() -> None:
 
 
 def _check_backup_password(secret: str) -> bool:
-    raw = vault_store.get(_BACKUP_PW)
+    raw = vault_store.get_strict(_BACKUP_PW)
     if not raw or not secret or len(secret) > 1024:
         return False
     rec = json.loads(raw)
@@ -824,13 +863,17 @@ def _check_backup_password(secret: str) -> bool:
 
 def _stamp_backup_password(t: float) -> None:
     """Note when the backup password was last used (a date, never the password or its hash outside the store)."""
-    try:
-        rec = json.loads(vault_store.get(_BACKUP_PW) or "null")
-    except ValueError:
-        return
-    if isinstance(rec, dict):
-        rec["last_used"] = int(t)
-        vault_store.put(_BACKUP_PW, json.dumps(rec))
+    def stamp(raw):                                            # one atomic read-modify-write (L9.344 r1)
+        try:
+            rec = json.loads(raw or "null")
+        except ValueError:
+            return raw                                         # damaged: left exactly as it is
+        if not isinstance(rec, dict):
+            return raw
+        rec["last_used"] = max(int(t), int(rec.get("last_used") or 0))
+        return json.dumps(rec)
+    with _lock:
+        vault_store.update(_BACKUP_PW, stamp)
 
 
 def backup_password_info() -> dict:
@@ -995,7 +1038,9 @@ def _check_passkey(factor: dict, origins) -> tuple:
             cur = _parse_passkeys(raw)
             for x in cur:
                 if x.get("id") == rec["id"] and x.get("rp_id") == rec.get("rp_id"):
-                    x["sign_count"], x["last_used"] = rec["sign_count"], rec["last_used"]
+                    # never lower a counter another request already raised (L9.344 r1)
+                    x["sign_count"] = max(int(x.get("sign_count") or 0), int(rec["sign_count"] or 0))
+                    x["last_used"] = max(int(x.get("last_used") or 0), rec["last_used"])
             return json.dumps(cur) if cur else None
         with _lock:
             vault_store.update(_PASSKEYS, stamp)
@@ -1030,7 +1075,7 @@ def _not_set_up(method: str, auth_ids=None) -> Optional[dict]:
     elif method == "passkey":
         n = len(_passkeys())
     elif method == "backup_password":
-        n = bool(vault_store.get(_BACKUP_PW))
+        n = bool(vault_store.get_strict(_BACKUP_PW))
     else:
         n = recovery_codes_left()
     if n:
@@ -1092,7 +1137,10 @@ def _finish(results: list, scope: str, now: Optional[float], combined: Optional[
         return out
     used, extra = [], {}
     for r in results:
-        extra.update(r["commit"]() or {})
+        try:
+            extra.update(r["commit"]() or {})
+        except _CommitRace as exc:                             # used up by another request meanwhile: refuse
+            return {"ok": False, "reason": "reused", "method": exc.method, "message": exc.message}
         used.append({"method": r["method"], "label": r.get("label") or METHOD_LABELS.get(r["method"], "")})
     _succeeded(scope)
     note_activity(used, scope)
@@ -1195,8 +1243,21 @@ def _check_totp(code: str, now: Optional[float], auth_ids=None) -> dict:
         a, step = fresh[0]
 
         def commit():
+            def advance(raw):                                  # check + write in ONE store update (L9.344 r1)
+                try:
+                    cur = json.loads(raw or "null")
+                except ValueError as exc:
+                    raise SecretsUnavailable("an authenticator record is damaged") from exc
+                if not isinstance(cur, dict):
+                    raise _CommitRace("totp", "That authenticator app was removed meanwhile.")
+                if step <= int(cur.get("last_step", -1)):
+                    raise _CommitRace("totp", "That code was already used (each code works once). Wait for the "
+                                              "next code in your app and enter that one.")
+                cur["last_step"], cur["last_used"] = step, int(t)
+                return json.dumps(cur)
+            with _lock:
+                vault_store.update(_AUTH_PREFIX + a["id"], advance)
             a["last_step"], a["last_used"] = step, int(t)
-            _auth_save(a)
             return {}
         return {"ok": True, "reason": "ok", "method": "totp", "authenticator": a.get("label", ""),
                 "authenticator_id": a["id"], "label": a.get("label") or METHOD_LABELS["totp"], "message": "Verified.",

@@ -113,6 +113,24 @@ def _kr_index_load() -> dict:
         return {}
 
 
+def _kr_index_load_strict() -> dict:
+    """The keyring index for a read-modify-write (L9.344 r1): raises SecretsUnavailable when it cannot be read or is
+    damaged - saving a {} read from an error would wipe every other name from the index."""
+    try:
+        raw = _KR.get_password(f"{_SERVICE}:_index", "index")
+    except Exception as exc:  # noqa: BLE001
+        raise SecretsUnavailable(f"keyring index could not be read: {type(exc).__name__}") from exc
+    if not raw:
+        return {}
+    try:
+        d = json.loads(raw)
+    except ValueError as exc:
+        raise SecretsUnavailable("keyring index is damaged") from exc
+    if not isinstance(d, dict):
+        raise SecretsUnavailable("keyring index is damaged")
+    return d
+
+
 def _kr_index_save(idx: dict) -> None:
     try:
         _KR.set_password(f"{_SERVICE}:_index", "index", json.dumps(idx))
@@ -190,12 +208,27 @@ class _FileLock:
     """Exclusive lock on ``<file>.lock`` (msvcrt on Windows, flock elsewhere); waits up to _LOCK_TIMEOUT_S. Holds no
     secret; the lock file is never deleted (deleting it would race a waiting process)."""
 
+    _held = threading.local()          # per thread: {path: depth} - a nested acquire (set_ inside update) re-enters
+
     def __init__(self, path: Path):
         self.path = path
         self.fd = None
+        self.nested = False
+
+    def _depths(self) -> dict:
+        d = getattr(self._held, "d", None)
+        if d is None:
+            d = self._held.d = {}
+        return d
 
     def __enter__(self):
         import time
+        depths = self._depths()
+        key = str(self.path)
+        if depths.get(key, 0) > 0:
+            depths[key] += 1
+            self.nested = True
+            return self
         fd = os.open(str(self.path), os.O_RDWR | os.O_CREAT, 0o600)
         deadline = time.monotonic() + _LOCK_TIMEOUT_S
         while True:
@@ -214,9 +247,17 @@ class _FileLock:
                     raise TimeoutError("H2Vault secret store is locked by another process")
                 time.sleep(0.05)
         self.fd = fd
+        depths[key] = 1
         return self
 
     def __exit__(self, *exc):
+        depths = self._depths()
+        key = str(self.path)
+        depths[key] = depths.get(key, 1) - 1
+        if self.nested:
+            self.nested = False
+            return False
+        depths.pop(key, None)
         try:
             if os.name == "nt":
                 import msvcrt
@@ -594,10 +635,14 @@ def set_(scope: str, name: str, value: str) -> None:
         raise ValueError("value too large (max 64 KiB)")
     with _LOCK:
         if _BACKEND == "keyring":
-            _kr_set(_kr_service(scope), name, value)
-            idx = _kr_index_load()
-            idx[scope] = sorted(set(idx.get(scope, [])) | {name})
-            _kr_index_save(idx)
+            try:
+                with _file_lock():                            # index read-modify-write: cross-process (L9.344 r1)
+                    idx = _kr_index_load_strict()             # unreadable -> raise before anything is written
+                    _kr_set(_kr_service(scope), name, value)
+                    idx[scope] = sorted(set(idx.get(scope, [])) | {name})
+                    _kr_index_save(idx)
+            except TimeoutError as exc:
+                raise SecretsUnavailable(f"secret {scope}/{name}: store is locked") from exc
             return
         if _BACKEND == "enc-file":
             with _file_lock():
@@ -615,17 +660,21 @@ def delete(scope: str, name: str) -> bool:
     with _LOCK:
         if _BACKEND == "keyring":
             try:
-                _kr_drop_pieces(_kr_service(scope), name)
-                _KR.delete_password(_kr_service(scope), name)
-                ok = True
-            except Exception:  # noqa: BLE001
-                ok = False
-            idx = _kr_index_load()
-            if name in idx.get(scope, []):
-                idx[scope] = [n for n in idx[scope] if n != name]
-                if not idx[scope]:
-                    idx.pop(scope, None)
-                _kr_index_save(idx)
+                with _file_lock():                            # index read-modify-write: cross-process (L9.344 r1)
+                    idx = _kr_index_load_strict()             # unreadable -> raise, the index is never wiped
+                    try:
+                        _kr_drop_pieces(_kr_service(scope), name)
+                        _KR.delete_password(_kr_service(scope), name)
+                        ok = True
+                    except Exception:  # noqa: BLE001
+                        ok = False
+                    if name in idx.get(scope, []):
+                        idx[scope] = [n for n in idx[scope] if n != name]
+                        if not idx[scope]:
+                            idx.pop(scope, None)
+                        _kr_index_save(idx)
+            except TimeoutError as exc:
+                raise SecretsUnavailable(f"secret {scope}/{name}: store is locked") from exc
             return ok
         if _BACKEND == "enc-file":
             with _file_lock():
