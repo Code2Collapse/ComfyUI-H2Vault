@@ -12,6 +12,12 @@ Backends, chosen at import time:
      folder, a backup), not against someone with the whole user directory - set the env passphrase for more.
   3. Neither: ``set_`` raises; nothing is ever stored in plaintext.
 
+File-backend KDF (L9.344): new files use Argon2id (``"kdf": {"name": "argon2id", ...}`` in the file, via the installed
+``cryptography``); a file without a ``kdf`` field is the old PBKDF2 format and keeps working unchanged. Upgrading an old
+file is opt-in: ``migrate_file_kdf()`` re-encrypts every value under Argon2id in one atomic write. Every read-modify-write
+of the file holds a cross-process lock (``secrets.enc.json.lock``), so two ComfyUI processes sharing one user dir
+cannot lose each other's writes.
+
 ``H2VAULT_SECRETS_BACKEND=file`` forces the file backend: the OS credential store is one per OS user and shared by every
 ComfyUI install of that user, so a test install must never read the production install's vault key.
 
@@ -169,6 +175,59 @@ def _kr_get(service: str, name: str):
     return "".join(parts)
 
 
+# ── cross-process lock ──────────────────────────────────────────────────────────────────────────────────────────
+_LOCK_TIMEOUT_S = 30.0
+
+
+class _FileLock:
+    """Exclusive lock on ``<file>.lock`` (msvcrt on Windows, flock elsewhere); waits up to _LOCK_TIMEOUT_S. Holds no
+    secret; the lock file is never deleted (deleting it would race a waiting process)."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.fd = None
+
+    def __enter__(self):
+        import time
+        fd = os.open(str(self.path), os.O_RDWR | os.O_CREAT, 0o600)
+        deadline = time.monotonic() + _LOCK_TIMEOUT_S
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    os.lseek(fd, 0, 0)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    os.close(fd)
+                    raise TimeoutError("H2Vault secret store is locked by another process")
+                time.sleep(0.05)
+        self.fd = fd
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            if os.name == "nt":
+                import msvcrt
+                os.lseek(self.fd, 0, 0)
+                msvcrt.locking(self.fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.fd, fcntl.LOCK_UN)
+        finally:
+            os.close(self.fd)
+            self.fd = None
+        return False
+
+
+def _file_lock() -> _FileLock:
+    return _FileLock(_enc_path().with_name(_enc_path().name + ".lock"))
+
+
 # ── encrypted file ──────────────────────────────────────────────────────────────────────────────────────────────
 def _read_or_create_passphrase() -> bytes:
     env = os.environ.get("H2VAULT_SECRETS_PASSPHRASE")
@@ -189,7 +248,10 @@ def _read_or_create_passphrase() -> bytes:
 def _enc_load() -> dict:
     p = _enc_path()
     if not p.exists():
-        return {"salt": base64.b64encode(_stdlib_secrets.token_bytes(16)).decode("ascii"), "data": {}}
+        blob = {"salt": base64.b64encode(_stdlib_secrets.token_bytes(16)).decode("ascii"), "data": {}}
+        if _argon2_available():
+            blob["kdf"] = dict(ARGON2_KDF)
+        return blob
     return json.loads(p.read_text("utf-8"))           # a damaged file raises: never clobbered silently
 
 
@@ -204,13 +266,84 @@ def _enc_save(blob: dict) -> None:
         pass
 
 
+# Argon2id parameters for the file backend: RFC 9106 second recommendation (64 MiB, t=3, p=4).
+ARGON2_KDF = {"name": "argon2id", "memory_kib": 65536, "iterations": 3, "lanes": 4}
+_ARGON2_BOUNDS = {"memory_kib": (19456, 1048576), "iterations": (1, 10), "lanes": (1, 16)}
+_KEY_CACHE: dict = {}          # (passphrase hash, salt, kdf) -> key; Argon2id is slow, files are read often
+
+
+def _argon2_available() -> bool:
+    try:
+        from cryptography.hazmat.primitives.kdf.argon2 import Argon2id  # noqa: F401
+        return True
+    except Exception:  # noqa: BLE001 - older cryptography: new files stay PBKDF2
+        return False
+
+
+def kdf_name(blob: dict) -> str:
+    kdf = blob.get("kdf")
+    return "pbkdf2-sha256" if not kdf else str(kdf.get("name"))
+
+
+def _derive(blob: dict) -> bytes:
+    import hashlib
+    pp = _read_or_create_passphrase()
+    kdf = blob.get("kdf")
+    salt = base64.b64decode(blob["salt"])
+    ck = (hashlib.sha256(pp).hexdigest(), blob["salt"], json.dumps(kdf, sort_keys=True))
+    hit = _KEY_CACHE.get(ck)
+    if hit is not None:
+        return hit
+    if not kdf:                                   # legacy format: unchanged
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+        key = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=200000).derive(pp)
+    elif kdf.get("name") == "argon2id":
+        for k, (lo, hi) in _ARGON2_BOUNDS.items():
+            if not lo <= int(kdf[k]) <= hi:
+                raise ValueError("secret store: KDF parameters out of range")
+        from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
+        key = Argon2id(salt=salt, length=32, iterations=int(kdf["iterations"]), lanes=int(kdf["lanes"]),
+                       memory_cost=int(kdf["memory_kib"])).derive(pp)
+    else:
+        raise ValueError("secret store: unknown KDF")
+    if len(_KEY_CACHE) > 8:
+        _KEY_CACHE.clear()
+    _KEY_CACHE[ck] = key
+    return key
+
+
 def _enc_fernet(blob: dict):
     from cryptography.fernet import Fernet
-    from cryptography.hazmat.primitives import hashes
-    from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+    return Fernet(base64.urlsafe_b64encode(_derive(blob)))
 
-    kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=base64.b64decode(blob["salt"]), iterations=200000)
-    return Fernet(base64.urlsafe_b64encode(kdf.derive(_read_or_create_passphrase())))
+
+def migrate_file_kdf() -> dict:
+    """Opt-in: re-encrypt an old PBKDF2 secrets file under Argon2id (fresh salt), one atomic write under the lock.
+    Returns ``{"migrated": bool, "kdf": name, "count": n}`` - never values. Any value that fails to decrypt aborts the
+    migration and leaves the file untouched."""
+    if _BACKEND != "enc-file":
+        return {"migrated": False, "kdf": None, "count": 0, "reason": "backend is " + _BACKEND}
+    if not _argon2_available():
+        return {"migrated": False, "kdf": "pbkdf2-sha256", "count": 0, "reason": "argon2id unavailable"}
+    with _LOCK, _file_lock():
+        if not _enc_path().exists():
+            return {"migrated": False, "kdf": None, "count": 0, "reason": "no file"}
+        old = _enc_load()
+        if old.get("kdf"):
+            return {"migrated": False, "kdf": kdf_name(old), "count": 0, "reason": "already migrated"}
+        fo = _enc_fernet(old)
+        new = {"salt": base64.b64encode(_stdlib_secrets.token_bytes(16)).decode("ascii"), "kdf": dict(ARGON2_KDF),
+               "data": {}}
+        fn = _enc_fernet(new)
+        n = 0
+        for scope, items in old.get("data", {}).items():
+            for name, ct in items.items():
+                pt = fo.decrypt(ct.encode("ascii"))     # raises -> nothing written
+                new["data"].setdefault(scope, {})[name] = fn.encrypt(pt).decode("ascii")
+                n += 1
+        _enc_save(new)
+        return {"migrated": True, "kdf": "argon2id", "count": n}
 
 
 # ── public API ──────────────────────────────────────────────────────────────────────────────────────────────────
@@ -255,10 +388,11 @@ def set_(scope: str, name: str, value: str) -> None:
             _kr_index_save(idx)
             return
         if _BACKEND == "enc-file":
-            blob = _enc_load()
-            blob.setdefault("data", {}).setdefault(scope, {})[name] = \
-                _enc_fernet(blob).encrypt(value.encode("utf-8")).decode("ascii")
-            _enc_save(blob)
+            with _file_lock():
+                blob = _enc_load()
+                blob.setdefault("data", {}).setdefault(scope, {})[name] = \
+                    _enc_fernet(blob).encrypt(value.encode("utf-8")).decode("ascii")
+                _enc_save(blob)
             return
         raise RuntimeError("H2Vault has no place to keep secrets: install 'cryptography' (or 'keyring'). It never "
                            "stores secrets in plaintext.")
@@ -282,18 +416,19 @@ def delete(scope: str, name: str) -> bool:
                 _kr_index_save(idx)
             return ok
         if _BACKEND == "enc-file":
-            try:
-                blob = _enc_load()
-            except Exception:  # noqa: BLE001
-                return False
-            d = blob.get("data", {}).get(scope, {})
-            if name not in d:
-                return False
-            del d[name]
-            if not d:
-                blob["data"].pop(scope, None)
-            _enc_save(blob)
-            return True
+            with _file_lock():
+                try:
+                    blob = _enc_load()
+                except Exception:  # noqa: BLE001
+                    return False
+                d = blob.get("data", {}).get(scope, {})
+                if name not in d:
+                    return False
+                del d[name]
+                if not d:
+                    blob["data"].pop(scope, None)
+                _enc_save(blob)
+                return True
         return False
 
 
