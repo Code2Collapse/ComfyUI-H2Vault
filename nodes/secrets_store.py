@@ -5,9 +5,10 @@
 Backends, chosen at import time:
   1. ``keyring`` (Windows Credential Manager / macOS Keychain / libsecret): service ``h2vault:<scope>``, user ``<name>``.
      A separate entry ``h2vault:_index`` keeps the names per scope (keyring cannot enumerate).
-  2. Encrypted file ``<ComfyUI user dir>/h2vault/secrets.enc.json`` (Fernet, key = PBKDF2-HMAC-SHA256 of a passphrase,
-     200 000 iterations, random salt kept in the file). The passphrase comes from ``H2VAULT_SECRETS_PASSPHRASE`` or, if
-     unset, a random one written once to ``<user dir>/h2vault/secrets.passphrase`` (0600 on POSIX). Honest scope: the
+  2. Encrypted file ``<ComfyUI user dir>/h2vault/secrets.enc.json`` (Fernet; key = Argon2id of a passphrase for new files,
+     PBKDF2-HMAC-SHA256 200 000 iterations for old files, random salt kept in the file - see "File-backend KDF"). The passphrase comes from ``H2VAULT_SECRETS_PASSPHRASE`` or, if
+     unset, a random one written once to ``<user dir>/h2vault/secrets.passphrase`` (0600 on POSIX; created atomically
+     under its own lock, so two processes starting together agree on one passphrase). Honest scope: the
      file and its passphrase sit side by side, so this protects against reading the file alone (a copied workflow
      folder, a backup), not against someone with the whole user directory - set the env passphrase for more.
   3. Neither: ``set_`` raises; nothing is ever stored in plaintext.
@@ -16,7 +17,9 @@ File-backend KDF (L9.344): new files use Argon2id (``"kdf": {"name": "argon2id",
 ``cryptography``); a file without a ``kdf`` field is the old PBKDF2 format and keeps working unchanged. Upgrading an old
 file is opt-in: ``migrate_file_kdf()`` re-encrypts every value under Argon2id in one atomic write. Every read-modify-write
 of the file holds a cross-process lock (``secrets.enc.json.lock``), so two ComfyUI processes sharing one user dir
-cannot lose each other's writes.
+cannot lose each other's writes; ``get``/``list_`` read under the same lock, and the final ``os.replace`` retries a
+transient Windows PermissionError (scanner / another reader) with a bounded backoff. Derived keys are cached in-process
+(Argon2id is deliberately slow); an existing salt and KDF in the file are never changed except by ``migrate_file_kdf``.
 
 ``H2VAULT_SECRETS_BACKEND=file`` forces the file backend: the OS credential store is one per OS user and shared by every
 ComfyUI install of that user, so a test install must never read the production install's vault key.
@@ -228,6 +231,25 @@ def _file_lock() -> _FileLock:
     return _FileLock(_enc_path().with_name(_enc_path().name + ".lock"))
 
 
+def _replace_retry(src: Path, dst: Path, attempts: int = 8) -> None:
+    """os.replace with a bounded backoff for Windows' transient PermissionError (a scanner or reader holding dst)."""
+    import time
+    delay = 0.01
+    for i in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if os.name != "nt" or i == attempts - 1:
+                try:
+                    os.unlink(src)
+                except OSError:
+                    pass
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2, 0.5)
+
+
 # ── encrypted file ──────────────────────────────────────────────────────────────────────────────────────────────
 def _read_or_create_passphrase() -> bytes:
     env = os.environ.get("H2VAULT_SECRETS_PASSPHRASE")
@@ -236,13 +258,24 @@ def _read_or_create_passphrase() -> bytes:
     p = _passphrase_path()
     if p.exists():
         return p.read_bytes().strip()
-    pp = _stdlib_secrets.token_urlsafe(32).encode("utf-8")
-    p.write_bytes(pp)
-    try:
-        os.chmod(p, 0o600)
-    except OSError:
-        pass
-    return pp
+    # Own lock file (not the store lock: _FileLock is not re-entrant and callers may already hold that one).
+    with _FileLock(p.with_name(p.name + ".lock")):
+        if p.exists():                                # another process won the race: use its passphrase
+            return p.read_bytes().strip()
+        pp = _stdlib_secrets.token_urlsafe(32).encode("utf-8")
+        tmp = p.with_name(f"{p.name}.{os.getpid()}.{_stdlib_secrets.token_hex(4)}.tmp")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+        try:
+            os.write(fd, pp)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        _replace_retry(tmp, p)
+        return pp
 
 
 def _enc_load() -> dict:
@@ -259,7 +292,7 @@ def _enc_save(blob: dict) -> None:
     p = _enc_path()
     tmp = p.with_suffix(p.suffix + ".tmp")
     tmp.write_text(json.dumps(blob, indent=1), encoding="utf-8")
-    os.replace(tmp, p)
+    _replace_retry(tmp, p)
     try:
         os.chmod(p, 0o600)
     except OSError:
@@ -365,7 +398,8 @@ def get(scope: str, name: str) -> Optional[str]:
                 return None
         if _BACKEND == "enc-file":
             try:
-                blob = _enc_load()
+                with _file_lock():
+                    blob = _enc_load()
                 ct = blob.get("data", {}).get(scope, {}).get(name)
                 return _enc_fernet(blob).decrypt(ct.encode("ascii")).decode("utf-8") if ct else None
             except Exception as exc:  # noqa: BLE001
@@ -441,7 +475,9 @@ def list_(scope: str) -> list[str]:
             return sorted(_kr_index_load().get(scope, []))
         if _BACKEND == "enc-file":
             try:
-                return sorted(_enc_load().get("data", {}).get(scope, {}).keys())
+                with _file_lock():
+                    blob = _enc_load()
+                return sorted(blob.get("data", {}).get(scope, {}).keys())
             except Exception:  # noqa: BLE001
                 return []
         return []
