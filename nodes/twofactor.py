@@ -46,7 +46,7 @@ import time
 from typing import Optional
 
 from . import store as vault_store
-from .secrets_store import SecretsUnavailable
+from .secrets_store import SecretsUnavailable, write_lock as _store_write_lock
 
 log = logging.getLogger("h2vault.twofactor")
 
@@ -596,9 +596,11 @@ _SET_UP_MEANWHILE = ("A second factor was set up meanwhile. Start again (it now 
 
 
 def begin_enrolment(account: str = "ComfyUI vault", label: str = "", add: bool = False,
-                    recovery: str = "auto") -> dict:
+                    recovery: str = "auto", *, enrol_token: Optional[str] = None) -> dict:
     """A new secret (+ recovery codes per `recovery`, see _codes_for), shown ONCE; active only after
-    confirm_enrolment(first code). `add`: another app next to the ones set up (the caller checked a proof first)."""
+    confirm_enrolment(first code). `add`: another app next to the ones set up (the caller checked a proof first).
+    `enrol_token` (routes pass a str, "" = none): the waiting setup is reused only by the caller holding its token -
+    any other caller gets a NEW secret, never someone else's (L9.344 r4). None = module caller (old reuse rule)."""
     if recovery not in RECOVERY_MODES:
         raise ValueError(f"Unknown recovery-code choice: {str(recovery)[:20]}.")
     with _lock:
@@ -616,7 +618,9 @@ def begin_enrolment(account: str = "ComfyUI vault", label: str = "", add: bool =
         label = label or _default_label(auths)
         if _pending and _pending.get("open") and any_enrolled():  # begun with no proof, a method exists now:
             _pending.clear()                                  # never hand that secret to a proven caller (L9.344 r3)
-        if _pending and time.time() - _pending.get("at", 0) <= 15 * 60:
+        mine = enrol_token is None or (bool(enrol_token) and
+                                       hmac.compare_digest(str(enrol_token), str(_pending.get("token") or "")))
+        if _pending and mine and time.time() - _pending.get("at", 0) <= 15 * 60:
             secret = _pending["secret"]                      # same setup while it is pending (QR <-> key)
             if _pending.get("recovery_mode", "auto") != recovery:
                 _pending["codes"] = _codes_for(recovery)     # the author changed the recovery choice: new codes
@@ -625,9 +629,10 @@ def begin_enrolment(account: str = "ComfyUI vault", label: str = "", add: bool =
             secret = os.urandom(20)
             codes = _codes_for(recovery)
             _pending.clear()
-            _pending.update({"secret": secret, "codes": codes, "at": time.time()})
+            _pending.update({"secret": secret, "codes": codes, "at": time.time(), "token": secrets.token_urlsafe(24)})
         _pending["label"], _pending["recovery_mode"] = label, recovery
         _pending["open"] = not any_enrolled()                 # begun with no proof (first setup) - see confirm
+        token = _pending["token"]
     left = recovery_codes_left()
     account = label if auths else account                    # the phone shows "H2Vault: <name>": two apps stay apart
     uri = _totp(secret).get_provisioning_uri(account, "H2Vault")
@@ -636,7 +641,8 @@ def begin_enrolment(account: str = "ComfyUI vault", label: str = "", add: bool =
             "otpauth_uri": uri, "qr_svg": qr_svg(uri), "recovery_codes": codes,
             "recovery_kept": 0 if codes else left, "recovery_replaces": left if codes else 0,
             "recovery_mode": recovery, "issuer": "H2Vault",
-            "account": account, "label": label, "algorithm": "SHA1", "digits": DIGITS, "period": STEP}
+            "account": account, "label": label, "algorithm": "SHA1", "digits": DIGITS, "period": STEP,
+            "enrol_token": token}
 
 
 def pending_has_codes() -> bool:
@@ -668,13 +674,18 @@ def last_enrolment_error() -> str:
     return str(_pending.get("last_error") or "")
 
 
-def confirm_enrolment(code: str, now: Optional[float] = None, recovery_saved: Optional[bool] = None) -> bool:
+def confirm_enrolment(code: str, now: Optional[float] = None, recovery_saved: Optional[bool] = None, *,
+                      enrol_token: Optional[str] = None) -> bool:
     """`recovery_saved` (the page's "I saved the recovery codes"): False refuses (ValueError) an enrolment that brings
-    recovery codes; None = not asked (module callers)."""
-    with _lock:
-        if not _pending or time.time() - _pending.get("at", 0) > 15 * 60:
+    recovery codes; None = not asked (module callers). `enrol_token`: the token begin_enrolment gave this caller;
+    another caller's setup is refused (PermissionError, L9.344 r4). None = module caller."""
+    with _lock, _store_write_lock():                          # the "nothing set up" recheck + the write: one
+        if not _pending or time.time() - _pending.get("at", 0) > 15 * 60:   # cross-process step (L9.344 r4)
             _pending.clear()
             raise PermissionError("No enrolment is waiting (or it expired). Start the setup again.")
+        if enrol_token is not None and not (enrol_token and hmac.compare_digest(
+                str(enrol_token), str(_pending.get("token") or ""))):
+            raise PermissionError("This setup was started somewhere else or replaced. Start the setup again.")
         if _pending.get("open") and any_enrolled():          # begun with no proof, methods exist now (L9.344 r2)
             _pending.clear()
             raise PermissionError("A second factor was set up meanwhile. Start the setup again (it now needs one of "
@@ -870,7 +881,7 @@ def set_backup_password(secret: str, *, first_setup: bool = False) -> None:
     if len(secret) > 1024:
         raise ValueError("That backup password is too long (at most 1024 characters).")
     salt, kdf = os.urandom(16), dict(PASSWORD_KDF)
-    with _lock:
+    with _lock, _store_write_lock():                          # recheck + write: one cross-process step (r4)
         if first_setup and any_enrolled():
             raise PermissionError(_SET_UP_MEANWHILE)
         vault_store.put(_BACKUP_PW, json.dumps({"v": 1, "salt": base64.b64encode(salt).decode("ascii"), "kdf": kdf,
@@ -997,7 +1008,7 @@ def passkey_register_finish(challenge_id: str, credential: dict, origins, *, fir
         if any(hmac.compare_digest(x["id"], out["id"]) for x in creds):
             raise PermissionError("This passkey is already registered here.")
         return json.dumps(creds + [rec])
-    with _lock:
+    with _lock, _store_write_lock():                          # recheck + write: one cross-process step (r4)
         if first_setup and any_enrolled():
             raise PermissionError(_SET_UP_MEANWHILE)
         vault_store.update(_PASSKEYS, add)

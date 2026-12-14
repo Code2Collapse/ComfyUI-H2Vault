@@ -298,6 +298,32 @@ def _file_lock() -> _FileLock:
     return _FileLock(_enc_path().with_name(_enc_path().name + ".lock"))
 
 
+class write_lock:
+    """The store's in-process lock + its cross-process file lock, in the order every write takes them (re-entrant
+    for this thread): a check and the writes after it are atomic against other ComfyUI processes too (L9.344 r4)."""
+
+    def __enter__(self):
+        _LOCK.acquire()
+        self._file = None
+        if _BACKEND in ("keyring", "enc-file"):
+            try:
+                f = _file_lock()
+                f.__enter__()
+            except Exception as exc:  # noqa: BLE001
+                _LOCK.release()
+                raise SecretsUnavailable("secret store is locked or unavailable") from exc
+            self._file = f
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            if self._file is not None:
+                self._file.__exit__(*exc)
+        finally:
+            _LOCK.release()
+        return False
+
+
 def _replace_retry(src: Path, dst: Path, attempts: int = 8) -> None:
     """os.replace with a bounded backoff for Windows' transient PermissionError (a scanner or reader holding dst).
     On any final OSError the temp file ``src`` is removed before the error propagates (no stray .tmp left)."""

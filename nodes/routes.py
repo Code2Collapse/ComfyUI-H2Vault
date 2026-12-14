@@ -1227,7 +1227,8 @@ def tfa_begin(body: dict) -> dict:
             return refused
     try:
         return {"ok": True, **twofactor.begin_enrolment(label=str(body.get("label") or ""),
-                                                       add=twofactor.enrolled(), recovery=recovery)}
+                                                       add=twofactor.enrolled(), recovery=recovery,
+                                                       enrol_token=str(body.get("enrol_token") or ""))}
     except ValueError as exc:
         raise _BadRequest(str(exc)) from None
     except PermissionError as exc:                            # too many / a name taken: a conflict, not a rate limit
@@ -1396,7 +1397,9 @@ def tfa_confirm(body: dict) -> dict:
     from . import twofactor
     try:                                                       # L9.343: active only once the codes were saved
         ok = twofactor.confirm_enrolment(str(body.get("code") or ""),
-                                         recovery_saved=body.get("recovery_saved") is True)
+                                         recovery_saved=body.get("recovery_saved") is True,
+                                         enrol_token=(str(body["enrol_token"]) if "enrol_token" in body
+                                                      else None))  # given: this caller's setup only (L9.344 r4)
     except ValueError as exc:
         raise _BadRequest(str(exc)) from None
     except PermissionError as exc:
