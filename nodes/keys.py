@@ -31,18 +31,21 @@ def _raw_public(private_raw: bytes) -> bytes:
 def install_private_key(create: bool = True) -> bytes | None:
     """The raw 32-byte private key of this install (created on first use)."""
     with _lock:
-        stored = vault_store.get(_NAME)
-        if stored:
-            return base64.b64decode(stored)
         if not create:
-            return None
-        from cryptography.hazmat.primitives import serialization
-        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+            stored = vault_store.get(_NAME)
+            return base64.b64decode(stored) if stored else None
 
-        raw = X25519PrivateKey.generate().private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
-                                                        serialization.NoEncryption())
-        vault_store.put(_NAME, base64.b64encode(raw).decode("ascii"))
-        return raw
+        def _new() -> str:
+            from cryptography.hazmat.primitives import serialization
+            from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+
+            raw = X25519PrivateKey.generate().private_bytes(serialization.Encoding.Raw,
+                                                            serialization.PrivateFormat.Raw,
+                                                            serialization.NoEncryption())
+            return base64.b64encode(raw).decode("ascii")
+
+        # an unreadable key raises SecretsUnavailable; it is never replaced by a fresh one
+        return base64.b64decode(vault_store.get_or_create(_NAME, _new))
 
 
 def install_public_key() -> bytes:

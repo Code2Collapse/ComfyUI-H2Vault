@@ -232,22 +232,24 @@ def _file_lock() -> _FileLock:
 
 
 def _replace_retry(src: Path, dst: Path, attempts: int = 8) -> None:
-    """os.replace with a bounded backoff for Windows' transient PermissionError (a scanner or reader holding dst)."""
+    """os.replace with a bounded backoff for Windows' transient PermissionError (a scanner or reader holding dst).
+    On any final OSError the temp file ``src`` is removed before the error propagates (no stray .tmp left)."""
     import time
     delay = 0.01
     for i in range(attempts):
         try:
             os.replace(src, dst)
             return
-        except PermissionError:
-            if os.name != "nt" or i == attempts - 1:
-                try:
-                    os.unlink(src)
-                except OSError:
-                    pass
-                raise
-            time.sleep(delay)
-            delay = min(delay * 2, 0.5)
+        except OSError as exc:
+            if isinstance(exc, PermissionError) and os.name == "nt" and i < attempts - 1:
+                time.sleep(delay)
+                delay = min(delay * 2, 0.5)
+                continue
+            try:
+                os.unlink(src)
+            except OSError:
+                pass
+            raise
 
 
 # ── encrypted file ──────────────────────────────────────────────────────────────────────────────────────────────
@@ -266,10 +268,17 @@ def _read_or_create_passphrase() -> bytes:
         tmp = p.with_name(f"{p.name}.{os.getpid()}.{_stdlib_secrets.token_hex(4)}.tmp")
         fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
         try:
-            os.write(fd, pp)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+            try:
+                os.write(fd, pp)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            try:                                      # never leave a half-written passphrase temp behind
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
         try:
             os.chmod(tmp, 0o600)
         except OSError:
@@ -291,7 +300,14 @@ def _enc_load() -> dict:
 def _enc_save(blob: dict) -> None:
     p = _enc_path()
     tmp = p.with_suffix(p.suffix + ".tmp")
-    tmp.write_text(json.dumps(blob, indent=1), encoding="utf-8")
+    try:
+        tmp.write_text(json.dumps(blob, indent=1), encoding="utf-8")
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     _replace_retry(tmp, p)
     try:
         os.chmod(p, 0o600)
@@ -387,25 +403,113 @@ def _validate(scope: str, name: str) -> None:
         raise ValueError("invalid secret name")
 
 
-def get(scope: str, name: str) -> Optional[str]:
+class SecretsUnavailable(RuntimeError):
+    """The store exists but this secret could not be read (lock timeout, damaged file, wrong passphrase, KDF or
+    decrypt error). Distinct from "absent": a caller that creates keys must never treat it as "no key yet"."""
+
+
+def get_strict(scope: str, name: str) -> Optional[str]:
+    """The value, or None only when the secret is truly absent. Raises SecretsUnavailable when it cannot be read."""
     _validate(scope, name)
     with _LOCK:
         if _BACKEND == "keyring":
-            try:
-                return _kr_get(_kr_service(scope), name)
-            except Exception as exc:  # noqa: BLE001
-                log.warning("secret %s/%s could not be read: %s", scope, name, type(exc).__name__)
-                return None
+            return _kr_get_strict(_kr_service(scope), name)
         if _BACKEND == "enc-file":
             try:
                 with _file_lock():
                     blob = _enc_load()
-                ct = blob.get("data", {}).get(scope, {}).get(name)
-                return _enc_fernet(blob).decrypt(ct.encode("ascii")).decode("utf-8") if ct else None
+                return _enc_decrypt_entry(blob, scope, name)
+            except SecretsUnavailable:
+                raise
             except Exception as exc:  # noqa: BLE001
-                log.warning("secret %s/%s could not be decrypted: %s", scope, name, type(exc).__name__)
-                return None
+                raise SecretsUnavailable(f"secret {scope}/{name} could not be read: {type(exc).__name__}") from exc
         return None
+
+
+def get(scope: str, name: str) -> Optional[str]:
+    """Back-compat read: None when absent OR unreadable (a warning is logged). Key-creating callers must use
+    get_strict() / get_or_create() instead - an unreadable key is not a missing key."""
+    try:
+        return get_strict(scope, name)
+    except SecretsUnavailable as exc:
+        log.warning("%s", exc)
+        return None
+
+
+def _kr_get_strict(service: str, name: str) -> Optional[str]:
+    try:
+        raw = _KR.get_password(service, name)
+    except Exception as exc:  # noqa: BLE001
+        raise SecretsUnavailable(f"secret {name} could not be read: {type(exc).__name__}") from exc
+    if not raw or not raw.startswith(_KR_MARK):
+        return raw
+    try:
+        n = int(raw[len(_KR_MARK):])
+        parts = [_KR.get_password(service, _kr_piece_name(name, i)) for i in range(max(0, n))]
+    except Exception as exc:  # noqa: BLE001
+        raise SecretsUnavailable(f"secret {name} could not be read: {type(exc).__name__}") from exc
+    if any(p is None for p in parts):
+        raise SecretsUnavailable(f"secret {name} is incomplete (a piece is missing)")
+    return "".join(parts)
+
+
+def _enc_decrypt_entry(blob: dict, scope: str, name: str) -> Optional[str]:
+    ct = blob.get("data", {}).get(scope, {}).get(name)
+    if not ct:
+        return None
+    try:
+        return _enc_fernet(blob).decrypt(ct.encode("ascii")).decode("utf-8")
+    except Exception as exc:  # noqa: BLE001
+        raise SecretsUnavailable(f"secret {scope}/{name} could not be decrypted: {type(exc).__name__}") from exc
+
+
+def get_or_create(scope: str, name: str, factory) -> str:
+    """Return the stored value; only when it is truly absent, store ``factory()`` and return it. Presence check and
+    write happen under one cross-process lock, so two processes agree on one value. Never overwrites an existing
+    entry; raises SecretsUnavailable (lock timeout, damaged file, decrypt/KDF error) instead of guessing."""
+    _validate(scope, name)
+    with _LOCK:
+        if _BACKEND == "keyring":
+            try:
+                lock = _file_lock()
+            except Exception as exc:  # noqa: BLE001
+                raise SecretsUnavailable(f"secret {scope}/{name}: lock unavailable") from exc
+            try:
+                with lock:
+                    cur = _kr_get_strict(_kr_service(scope), name)
+                    if cur:
+                        return cur
+                    value = factory()
+                    set_(scope, name, value)
+                    return value
+            except TimeoutError as exc:
+                raise SecretsUnavailable(f"secret {scope}/{name}: store is locked") from exc
+        if _BACKEND == "enc-file":
+            try:
+                with _file_lock():
+                    blob = _enc_load()
+                    cur = _enc_decrypt_entry(blob, scope, name)
+                    if cur is not None:
+                        return cur
+                    value = factory()
+                    _check_value(value)
+                    blob.setdefault("data", {}).setdefault(scope, {})[name] = \
+                        _enc_fernet(blob).encrypt(value.encode("utf-8")).decode("ascii")
+                    _enc_save(blob)
+                    return value
+            except (SecretsUnavailable, ValueError):
+                raise
+            except Exception as exc:  # noqa: BLE001
+                raise SecretsUnavailable(f"secret {scope}/{name} could not be read: {type(exc).__name__}") from exc
+        raise RuntimeError("H2Vault has no place to keep secrets: install 'cryptography' (or 'keyring'). It never "
+                           "stores secrets in plaintext.")
+
+
+def _check_value(value) -> None:
+    if not isinstance(value, str) or not value:
+        raise ValueError("value must be a non-empty string")
+    if len(value) > 64 * 1024:
+        raise ValueError("value too large (max 64 KiB)")
 
 
 def set_(scope: str, name: str, value: str) -> None:

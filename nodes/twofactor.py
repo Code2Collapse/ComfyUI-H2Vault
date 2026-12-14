@@ -863,12 +863,8 @@ def _take_challenge(cid: str, kind: str) -> dict:
 
 def _user_handle() -> bytes:
     from .webauthn_min import b64url, unb64url
-    raw = vault_store.get(_USER_HANDLE)
-    if raw:
-        return unb64url(raw)
-    handle = os.urandom(16)
-    vault_store.put(_USER_HANDLE, b64url(handle))
-    return handle
+    # never replace an unreadable handle with a new one (registered passkeys are bound to it)
+    return unb64url(vault_store.get_or_create(_USER_HANDLE, lambda: b64url(os.urandom(16))))
 
 
 PASSKEY_KINDS = {"any": None, "platform": "platform", "security_key": "cross-platform"}   # -> authenticatorAttachment

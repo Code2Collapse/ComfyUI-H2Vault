@@ -70,10 +70,9 @@ def master_key() -> bytes:
     global _KEY
     with _KEY_LOCK:
         if _KEY is None:
-            raw = secrets_store.get("models", "store_key")
-            if not raw:
-                raw = base64.b64encode(os.urandom(32)).decode("ascii")
-                secrets_store.set_("models", "store_key", raw)
+            # get_or_create: an unreadable key raises SecretsUnavailable; it is never replaced by a new one.
+            raw = secrets_store.get_or_create("models", "store_key",
+                                              lambda: base64.b64encode(os.urandom(32)).decode("ascii"))
             _KEY = base64.b64decode(raw)
         return _KEY
 

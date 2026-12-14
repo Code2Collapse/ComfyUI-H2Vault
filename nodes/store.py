@@ -23,6 +23,19 @@ def get(name: str) -> Optional[str]:
     return secrets_store.get(SCOPE, name)
 
 
+def get_or_create(name: str, factory) -> str:
+    """Stored value, or ``factory()`` stored atomically when truly absent. Raises secrets_store.SecretsUnavailable
+    when the entry exists but cannot be read - never overwrites it."""
+    if BACKEND is not None:
+        cur = BACKEND.get(name)
+        if not cur:
+            cur = BACKEND[name] = factory()
+        return cur
+    from . import secrets_store
+
+    return secrets_store.get_or_create(SCOPE, name, factory)
+
+
 def put(name: str, value: str) -> None:
     if BACKEND is not None:
         BACKEND[name] = value
