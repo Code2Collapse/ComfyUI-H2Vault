@@ -595,6 +595,15 @@ def _codes_for(recovery: str) -> list:
 _SET_UP_MEANWHILE = ("A second factor was set up meanwhile. Start again (it now needs one of your methods).")
 
 
+def _token_is_mine(enrol_token: str) -> bool:
+    """Constant-time compare of a caller's enrol_token with the waiting setup's, on bytes. A non-ASCII token is a
+    malformed request (ValueError -> 400), never a TypeError from compare_digest (-> 500) (L9.344 r5)."""
+    if not enrol_token.isascii():
+        raise ValueError("That setup token is not valid. Start the setup again.")
+    return bool(enrol_token) and hmac.compare_digest(enrol_token.encode("ascii"),
+                                                      str(_pending.get("token") or "").encode("ascii"))
+
+
 def begin_enrolment(account: str = "ComfyUI vault", label: str = "", add: bool = False,
                     recovery: str = "auto", *, enrol_token: Optional[str] = None) -> dict:
     """A new secret (+ recovery codes per `recovery`, see _codes_for), shown ONCE; active only after
@@ -618,8 +627,7 @@ def begin_enrolment(account: str = "ComfyUI vault", label: str = "", add: bool =
         label = label or _default_label(auths)
         if _pending and _pending.get("open") and any_enrolled():  # begun with no proof, a method exists now:
             _pending.clear()                                  # never hand that secret to a proven caller (L9.344 r3)
-        mine = enrol_token is None or (bool(enrol_token) and
-                                       hmac.compare_digest(str(enrol_token), str(_pending.get("token") or "")))
+        mine = enrol_token is None or _token_is_mine(str(enrol_token))
         if _pending and mine and time.time() - _pending.get("at", 0) <= 15 * 60:
             secret = _pending["secret"]                      # same setup while it is pending (QR <-> key)
             if _pending.get("recovery_mode", "auto") != recovery:
@@ -683,8 +691,7 @@ def confirm_enrolment(code: str, now: Optional[float] = None, recovery_saved: Op
         if not _pending or time.time() - _pending.get("at", 0) > 15 * 60:   # cross-process step (L9.344 r4)
             _pending.clear()
             raise PermissionError("No enrolment is waiting (or it expired). Start the setup again.")
-        if enrol_token is not None and not (enrol_token and hmac.compare_digest(
-                str(enrol_token), str(_pending.get("token") or ""))):
+        if enrol_token is not None and not _token_is_mine(str(enrol_token)):
             raise PermissionError("This setup was started somewhere else or replaced. Start the setup again.")
         if _pending.get("open") and any_enrolled():          # begun with no proof, methods exist now (L9.344 r2)
             _pending.clear()
