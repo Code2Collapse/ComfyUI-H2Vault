@@ -122,11 +122,14 @@ def enrolled() -> bool:
 
 # ── authenticator apps: one store entry each ────────────────────────────────────────────────────────────────────
 def _parse_auth_ids(raw) -> list:
+    # Damaged content is never "no apps" (L9.344 r2): that would open check_manage and let the next write replace it.
     try:
         ids = json.loads(raw or "[]")
-    except ValueError:
-        ids = []
-    return [i for i in ids if isinstance(i, str) and i] if isinstance(ids, list) else []
+    except ValueError as exc:
+        raise SecretsUnavailable("the authenticator index is damaged") from exc
+    if not isinstance(ids, list):
+        raise SecretsUnavailable("the authenticator index is damaged")
+    return [i for i in ids if isinstance(i, str) and i]
 
 
 def _auth_ids() -> list:
@@ -217,16 +220,28 @@ def rename_totp(auth_id: str, label: str) -> None:
                               "list.")
         if _label_taken(label, auths, rec["id"]):
             raise ValueError(f"Another authenticator is already called '{label}'. Choose another name.")
-        rec["label"] = label
-        _auth_save(rec)
+        def relabel(raw):                                      # re-read under the store lock: never write back an
+            try:                                               # older last_step (L9.344 r2)
+                cur = json.loads(raw or "null")
+            except ValueError as exc:
+                raise SecretsUnavailable("an authenticator record is damaged") from exc
+            if not isinstance(cur, dict) or not cur.get("secret"):
+                raise LookupError("That authenticator is not set up here any more (removed in another tab?). "
+                                  "Reload this list.")
+            cur["label"] = label
+            return json.dumps(cur)
+        vault_store.update(_AUTH_PREFIX + rec["id"], relabel)
 
 
 def _parse_passkeys(raw) -> list:
+    # Damaged content is never "no passkeys" (L9.344 r2): fail closed, the next write never replaces it.
     try:
         out = json.loads(raw or "[]")
-        return out if isinstance(out, list) else []
-    except ValueError:
-        return []
+    except ValueError as exc:
+        raise SecretsUnavailable("the passkey list is damaged") from exc
+    if not isinstance(out, list):
+        raise SecretsUnavailable("the passkey list is damaged")
+    return out
 
 
 def _passkeys() -> list:
@@ -479,12 +494,13 @@ def _fails_load() -> dict:
 
 
 def _parse_fails(raw) -> dict:
+    # Damaged counters are never "no failures" (L9.344 r2): the lockout fails closed and nothing is overwritten.
     try:
         state = json.loads(raw or "{}")
-    except ValueError:
-        state = {}
-    if not isinstance(state, dict):
-        state = {}
+    except ValueError as exc:
+        raise SecretsUnavailable("the failure counters are damaged") from exc
+    if not isinstance(state, dict) or not isinstance(state.get("scopes", {}), dict):
+        raise SecretsUnavailable("the failure counters are damaged")
     if "count" in state:                                       # the format before scopes: one install-wide counter
         state = {"scopes": {"manage": {"count": state.get("count", 0), "until": state.get("until", 0)}}}
     state.setdefault("scopes", {})
@@ -606,6 +622,7 @@ def begin_enrolment(account: str = "ComfyUI vault", label: str = "", add: bool =
             _pending.clear()
             _pending.update({"secret": secret, "codes": codes, "at": time.time()})
         _pending["label"], _pending["recovery_mode"] = label, recovery
+        _pending["open"] = not any_enrolled()                 # begun with no proof (first setup) - see confirm
     left = recovery_codes_left()
     account = label if auths else account                    # the phone shows "H2Vault: <name>": two apps stay apart
     uri = _totp(secret).get_provisioning_uri(account, "H2Vault")
@@ -653,6 +670,10 @@ def confirm_enrolment(code: str, now: Optional[float] = None, recovery_saved: Op
         if not _pending or time.time() - _pending.get("at", 0) > 15 * 60:
             _pending.clear()
             raise PermissionError("No enrolment is waiting (or it expired). Start the setup again.")
+        if _pending.get("open") and any_enrolled():          # begun with no proof, methods exist now (L9.344 r2)
+            _pending.clear()
+            raise PermissionError("A second factor was set up meanwhile. Start the setup again (it now needs one of "
+                                  "your methods).")
         if recovery_saved is False and _pending.get("codes"):
             raise ValueError("Confirm that you saved the recovery codes first (tick 'I saved the recovery codes').")
         step = _match(_pending["secret"], code, now)
@@ -1038,8 +1059,12 @@ def _check_passkey(factor: dict, origins) -> tuple:
             cur = _parse_passkeys(raw)
             for x in cur:
                 if x.get("id") == rec["id"] and x.get("rp_id") == rec.get("rp_id"):
-                    # never lower a counter another request already raised (L9.344 r1)
-                    x["sign_count"] = max(int(x.get("sign_count") or 0), int(rec["sign_count"] or 0))
+                    # never lower a counter; a count not above one another request stored = cloned key (L9.344 r2)
+                    stored_count, new_count = int(x.get("sign_count") or 0), int(rec["sign_count"] or 0)
+                    if (stored_count or new_count) and new_count <= stored_count:
+                        raise _CommitRace("passkey", "That passkey answer was already used (or the key may be "
+                                                     "cloned). Try again.")
+                    x["sign_count"] = new_count
                     x["last_used"] = max(int(x.get("last_used") or 0), rec["last_used"])
             return json.dumps(cur) if cur else None
         with _lock:
@@ -1373,10 +1398,18 @@ def manage_begin(factor: Optional[dict] = None, *, now: Optional[float] = None, 
     return {**out, "ok": True, "manage_token": token, "expires_in": MANAGE_SECONDS}
 
 
+def _live_proven(rec) -> set:
+    """A token's proofs; the first-setup "*" counts only while nothing is set up (L9.344 r2)."""
+    proven = set(rec["proven"])
+    if ALL_PROVEN in proven and any_enrolled():
+        proven.discard(ALL_PROVEN)
+    return proven
+
+
 def proven_by(token: str) -> set:
     with _lock:
         rec = _manage.get(str(token or ""))
-        return set(rec["proven"]) if rec and rec["exp"] >= time.monotonic() else set()
+        return _live_proven(rec) if rec and rec["exp"] >= time.monotonic() else set()
 
 
 def add_proof(token: str, detail: dict) -> None:
@@ -1445,11 +1478,12 @@ def check_manage(token: str, change: Optional[str] = None, *, item: Optional[str
         return
     with _lock:
         rec = _manage.get(str(token or ""))
-    if rec is None or rec["exp"] < time.monotonic():
+        proven = _live_proven(rec) if rec is not None else set()
+    if rec is None or rec["exp"] < time.monotonic() or not proven:
         raise PermissionError("Confirm it is you first (one of your second-factor methods); the confirmation lasts "
                               "10 minutes.")
     if change:
-        need = step_up_vaults(change, rec["proven"], item=item, adding=adding)
+        need = step_up_vaults(change, proven, item=item, adding=adding)
         if need:
             raise StepUpRequired(change, need)
 
@@ -1467,13 +1501,27 @@ def _known_path():
     return secrets_store._user_dir() / KNOWN_VAULTS_FILE
 
 
-def known_vaults() -> list:
+def _known_load() -> dict:
+    """The notes; {} only when the file does not exist. Unreadable or damaged raises SecretsUnavailable (L9.344 r2):
+    "no vaults" would switch the step-up checks off, and a write would replace the notes."""
+    path = _known_path()
     try:
-        data = json.loads(_known_path().read_text("utf-8"))
-    except (OSError, ValueError):
-        return []
+        text = path.read_text("utf-8")
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise SecretsUnavailable(f"{KNOWN_VAULTS_FILE} could not be read: {type(exc).__name__}") from exc
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise SecretsUnavailable(f"{KNOWN_VAULTS_FILE} is damaged") from exc
     if not isinstance(data, dict):
-        return []
+        raise SecretsUnavailable(f"{KNOWN_VAULTS_FILE} is damaged")
+    return data
+
+
+def known_vaults() -> list:
+    data = _known_load()
     return [{"vault_id": str(k), "title": str(v.get("title") or ""), "methods": list(v.get("methods") or []),
              "policy": _noted_policy(v)} for k, v in data.items() if isinstance(v, dict)]
 
@@ -1494,13 +1542,10 @@ def note_vault(vault_id: str, methods, title: str = "", policy: Optional[dict] =
     if not vault_id:
         return
     try:
-        with _lock:
+        from . import secrets_store
+        with _lock, secrets_store._FileLock(_known_path().with_suffix(".lock")):   # cross-process read-modify-write
             path = _known_path()
-            try:
-                data = json.loads(path.read_text("utf-8"))
-                data = data if isinstance(data, dict) else {}
-            except (OSError, ValueError):
-                data = {}
+            data = _known_load()                               # damaged -> raise, never overwritten with {}
             old = data.get(vault_id) if isinstance(data.get(vault_id), dict) else {}
             data[vault_id] = {"title": _clean_label(title)[:80] or old.get("title", ""), "methods": list(methods),
                               "seen": int(time.time())}

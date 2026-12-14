@@ -309,12 +309,14 @@ def add(text: str, *, author_pub: bytes, vault_id: str, install_pub: bytes) -> d
     """Verify a licence against the vault it is added to, then keep it. -> the parsed licence."""
     lic = verify(parse(text), author_pub=author_pub, vault_id=vault_id, install_pub=install_pub)
     def merge(raw):                                            # unreadable list -> SecretsUnavailable, no write
-        try:
+        try:                                                   # damaged list is never [] (L9.344 r2)
             v = json.loads(raw) if raw else []
-        except ValueError:
-            v = []
+        except ValueError as exc:
+            raise _ss().SecretsUnavailable("the stored licence list is damaged") from exc
+        if not isinstance(v, list):
+            raise _ss().SecretsUnavailable("the stored licence list is damaged")
         mine = []
-        for t in (v if isinstance(v, list) else []):
+        for t in v:
             if not isinstance(t, str):
                 continue
             try:
@@ -337,21 +339,29 @@ def remove(lid: str) -> bool:
     with _lock:
         removed = False
         for vault in _ss().list_(SCOPE_LICENCES):
-            texts = stored(vault)
-            keep = []
-            for t in texts:
+            def drop(raw):                                     # one store update per vault (L9.344 r2)
+                nonlocal removed
+                if not raw:
+                    return None
                 try:
-                    if parse(t)["lid"] == lid:
-                        removed = True
-                        continue
-                except LicenceError:
-                    pass
-                keep.append(t)
-            if len(keep) != len(texts):
-                if keep:
-                    _put_json(SCOPE_LICENCES, vault, keep)
-                else:
-                    _ss().delete(SCOPE_LICENCES, vault)
+                    texts = json.loads(raw)
+                except ValueError as exc:
+                    raise _ss().SecretsUnavailable("the stored licence list is damaged") from exc
+                if not isinstance(texts, list):
+                    raise _ss().SecretsUnavailable("the stored licence list is damaged")
+                keep = []
+                for t in texts:
+                    try:
+                        if isinstance(t, str) and parse(t)["lid"] == lid:
+                            removed = True
+                            continue
+                    except LicenceError:
+                        pass
+                    keep.append(t)
+                if len(keep) == len(texts):
+                    return raw
+                return json.dumps(keep, separators=(",", ":")) if keep else None
+            _ss().update(SCOPE_LICENCES, vault, drop)
         return removed
 
 

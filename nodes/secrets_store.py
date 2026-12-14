@@ -29,6 +29,7 @@ Values never leave this module through HTTP; callers are in-process Python only.
 from __future__ import annotations
 
 import base64
+import hmac
 import json
 import logging
 import os
@@ -156,7 +157,7 @@ def _kr_pieces(service: str, name: str) -> int:
         return 0
     if raw and raw.startswith(_KR_MARK):
         try:
-            return max(0, int(raw[len(_KR_MARK):]))
+            return max(0, int(raw[len(_KR_MARK):].split(":", 1)[0]))
         except ValueError:
             return 0
     return 0
@@ -179,7 +180,20 @@ def _kr_set(service: str, name: str, value: str) -> None:
     _kr_drop_pieces(service, name, keep=len(parts))
     for i, part in enumerate(parts):
         _KR.set_password(service, _kr_piece_name(name, i), part)
-    _KR.set_password(service, name, f"{_KR_MARK}{len(parts)}")      # written last: a crash leaves the old value
+    # written last, with a digest of the whole value: a write cut off partway (old and new pieces mixed) is detected
+    # on read instead of returned as one valid value (L9.344 r2)
+    _KR.set_password(service, name, f"{_KR_MARK}{len(parts)}:{_kr_digest(value)}")
+
+
+def _kr_digest(value: str) -> str:
+    import hashlib
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:32]
+
+
+def _kr_mark_parse(raw: str):
+    """marker -> (pieces, digest or None); markers from before L9.344 r2 carry no digest."""
+    n, _, digest = raw[len(_KR_MARK):].partition(":")
+    return int(n), (digest or None)
 
 
 def _kr_get(service: str, name: str):
@@ -197,7 +211,15 @@ def _kr_get(service: str, name: str):
             log.warning("secret %s is incomplete (a piece is missing)", name)
             return None
         parts.append(part)
-    return "".join(parts)
+    joined = "".join(parts)
+    try:
+        digest = _kr_mark_parse(raw)[1]
+    except ValueError:
+        digest = None
+    if digest is not None and not hmac.compare_digest(digest, _kr_digest(joined)):
+        log.warning("secret %s is damaged (its pieces do not match)", name)
+        return None
+    return joined
 
 
 # ── cross-process lock ──────────────────────────────────────────────────────────────────────────────────────────
@@ -493,7 +515,7 @@ def _kr_get_strict(service: str, name: str) -> Optional[str]:
     if not raw.startswith(_KR_MARK):
         return raw
     try:
-        n = int(raw[len(_KR_MARK):])
+        n, digest = _kr_mark_parse(raw)
         parts = [_KR.get_password(service, _kr_piece_name(name, i)) for i in range(max(0, n))]
     except Exception as exc:  # noqa: BLE001
         raise SecretsUnavailable(f"secret {name} could not be read: {type(exc).__name__}") from exc
@@ -502,6 +524,8 @@ def _kr_get_strict(service: str, name: str) -> Optional[str]:
     joined = "".join(parts)
     if not joined:
         raise SecretsUnavailable(f"secret {name} is present but empty")
+    if digest is not None and not hmac.compare_digest(digest, _kr_digest(joined)):
+        raise SecretsUnavailable(f"secret {name} is damaged (its pieces do not match)")
     return joined
 
 
@@ -666,8 +690,15 @@ def delete(scope: str, name: str) -> bool:
                         _kr_drop_pieces(_kr_service(scope), name)
                         _KR.delete_password(_kr_service(scope), name)
                         ok = True
-                    except Exception:  # noqa: BLE001
+                    except Exception as exc:  # noqa: BLE001
                         ok = False
+                        try:                                  # still there: never hide it from the index (L9.344 r2)
+                            still = _KR.get_password(_kr_service(scope), name) is not None
+                        except Exception:  # noqa: BLE001
+                            still = True
+                        if still:
+                            raise SecretsUnavailable(f"secret {scope}/{name} could not be deleted: "
+                                                     f"{type(exc).__name__}") from exc
                     if name in idx.get(scope, []):
                         idx[scope] = [n for n in idx[scope] if n != name]
                         if not idx[scope]:
