@@ -23,6 +23,30 @@ def get(name: str) -> Optional[str]:
     return secrets_store.get(SCOPE, name)
 
 
+def get_strict(name: str) -> Optional[str]:
+    """None only when truly absent; raises secrets_store.SecretsUnavailable when the entry cannot be read."""
+    if BACKEND is not None:
+        return BACKEND.get(name)
+    from . import secrets_store
+
+    return secrets_store.get_strict(SCOPE, name)
+
+
+def update(name: str, fn) -> Optional[str]:
+    """Atomic read-modify-write (see secrets_store.update): ``fn(current)`` -> new value, or None to delete. Raises
+    SecretsUnavailable - and writes nothing - when the current entry cannot be read."""
+    if BACKEND is not None:
+        new = fn(BACKEND.get(name))
+        if new is None:
+            BACKEND.pop(name, None)
+        else:
+            BACKEND[name] = new
+        return new
+    from . import secrets_store
+
+    return secrets_store.update(SCOPE, name, fn)
+
+
 def get_or_create(name: str, factory) -> str:
     """Stored value, or ``factory()`` stored atomically when truly absent. Raises secrets_store.SecretsUnavailable
     when the entry exists but cannot be read - never overwrites it."""

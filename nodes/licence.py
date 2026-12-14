@@ -306,20 +306,27 @@ def stored(vault_id: str) -> list:
 def add(text: str, *, author_pub: bytes, vault_id: str, install_pub: bytes) -> dict:
     """Verify a licence against the vault it is added to, then keep it. -> the parsed licence."""
     lic = verify(parse(text), author_pub=author_pub, vault_id=vault_id, install_pub=install_pub)
-    with _lock:
-        texts = stored(vault_id)
+    def merge(raw):                                            # unreadable list -> SecretsUnavailable, no write
+        try:
+            v = json.loads(raw) if raw else []
+        except ValueError:
+            v = []
         mine = []
-        for t in texts:
+        for t in (v if isinstance(v, list) else []):
+            if not isinstance(t, str):
+                continue
             try:
                 mine.append(parse(t))
             except LicenceError:
                 continue
         if any(m["lid"] == lic["lid"] for m in mine):
-            return lic
+            return raw
         if any(m["install"] == lic["install"] and m["issued"] > lic["issued"] for m in mine):
             raise LicenceError(NEWER_STORED)
         keep = sorted([lic, *mine], key=lambda m: m["issued"], reverse=True)[:MAX_STORED]
-        _put_json(SCOPE_LICENCES, str(vault_id), [m["text"] for m in keep])
+        return json.dumps([m["text"] for m in keep], separators=(",", ":"))
+    with _lock:
+        _ss().update(SCOPE_LICENCES, str(vault_id), merge)
     return lic
 
 
@@ -363,14 +370,27 @@ def clock_last_seen() -> Optional[float]:
 def record_run(lid: str, now: Optional[float] = None) -> dict:
     """One real run of a licensed vault on this installation (cached re-queues never get here)."""
     now = int(now if now is not None else time.time())
-    with _lock:
-        u = usage(lid)
-        u = {"runs": u["runs"] + 1, "last_seen": now}
-        _put_json(SCOPE_USAGE, str(lid), u)
-        last = clock_last_seen()
-        if last is None or now > last:
-            _ss().set_(SCOPE_CLOCK, "last_seen", str(now))
-    return u
+    out = {}
+
+    def bump(raw):                                             # unreadable count -> SecretsUnavailable, no restart
+        try:
+            u = json.loads(raw) if raw else {}
+        except ValueError as exc:
+            raise _ss().SecretsUnavailable(f"licence usage {lid} is damaged") from exc
+        runs = int(u.get("runs") or 0) if isinstance(u, dict) else 0
+        out.update(runs=runs + 1, last_seen=now)
+        return json.dumps(out, separators=(",", ":"))
+
+    def clock(raw):
+        try:
+            last = float(raw) if raw else None
+        except ValueError:
+            last = None
+        return str(now) if last is None or now > last else raw
+    with _lock:                                                # each read-modify-write under the store lock
+        _ss().update(SCOPE_USAGE, str(lid), bump)
+        _ss().update(SCOPE_CLOCK, "last_seen", clock)
+    return dict(out)
 
 
 def candidates(vault_id: str, *, author_pub: bytes, install_pub: bytes) -> list:
@@ -420,15 +440,24 @@ def author_private_key(create: bool = True) -> Optional[bytes]:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
     with _lock:
-        raw = _ss().get(SCOPE_AUTHOR, _AUTHOR_NAME)
-        if raw:
-            return base64.b64decode(raw)
         if not create:
-            return None
-        priv = Ed25519PrivateKey.generate().private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
-                                                          serialization.NoEncryption())
-        _ss().set_(SCOPE_AUTHOR, _AUTHOR_NAME, base64.b64encode(priv).decode("ascii"))
-        return priv
+            raw = _ss().get(SCOPE_AUTHOR, _AUTHOR_NAME)       # read-only: never writes
+            return base64.b64decode(raw) if raw else None
+
+        def new_key() -> str:
+            priv = Ed25519PrivateKey.generate().private_bytes(serialization.Encoding.Raw,
+                                                              serialization.PrivateFormat.Raw,
+                                                              serialization.NoEncryption())
+            return base64.b64encode(priv).decode("ascii")
+        # Atomic: creates only when truly absent; an unreadable key raises SecretsUnavailable (L9.344 v4).
+        return base64.b64decode(_ss().get_or_create(SCOPE_AUTHOR, _AUTHOR_NAME, new_key))
+
+
+def current_author_key() -> Optional[bytes]:
+    """The stored author key, None only when truly absent; raises SecretsUnavailable when it cannot be read (for a
+    caller about to replace it: an unreadable key is not a missing key)."""
+    raw = _ss().get_strict(SCOPE_AUTHOR, _AUTHOR_NAME)
+    return base64.b64decode(raw) if raw else None
 
 
 def author_public_key(create: bool = True) -> Optional[bytes]:
@@ -517,7 +546,7 @@ def backup_current_author(password: str) -> Optional[Path]:
     folder (review P1-4). -> its path, or None when there is no current key."""
     from . import secrets_store
 
-    priv = author_private_key(create=False)
+    priv = current_author_key()
     if priv is None:
         return None
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -534,7 +563,7 @@ def import_author(obj: Any, password: str, replace: bool = False) -> str:
     """Restore an author key backup (no proof checks: the route does them). -> its key id."""
     priv = read_author_file(obj, password)
     with _lock:
-        cur = author_private_key(create=False)
+        cur = current_author_key()                             # strict: unreadable -> raise, never replace
         if cur and cur != priv and not replace:
             raise LicenceError(OTHER_AUTHOR_KEY)
         store_author(priv)

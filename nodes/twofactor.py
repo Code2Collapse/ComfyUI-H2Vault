@@ -120,28 +120,33 @@ def enrolled() -> bool:
 
 
 # ── authenticator apps: one store entry each ────────────────────────────────────────────────────────────────────
-def _auth_ids() -> list:
+def _parse_auth_ids(raw) -> list:
     try:
-        ids = json.loads(vault_store.get(_AUTH_INDEX) or "[]")
+        ids = json.loads(raw or "[]")
     except ValueError:
         ids = []
     return [i for i in ids if isinstance(i, str) and i] if isinstance(ids, list) else []
 
 
+def _auth_ids() -> list:
+    # Strict: an unreadable index raises SecretsUnavailable instead of reading as "no apps" (L9.344 v4).
+    return _parse_auth_ids(vault_store.get_strict(_AUTH_INDEX))
+
+
 def _auth_save(rec: dict) -> None:
+    def add(raw):
+        ids = _parse_auth_ids(raw)
+        return json.dumps(ids if rec["id"] in ids else ids + [rec["id"]])
+    vault_store.update(_AUTH_INDEX, add)                      # raises before any write when the index is unreadable
     vault_store.put(_AUTH_PREFIX + rec["id"], json.dumps(rec))
-    ids = _auth_ids()
-    if rec["id"] not in ids:
-        vault_store.put(_AUTH_INDEX, json.dumps(ids + [rec["id"]]))
 
 
 def _auth_delete(aid: str) -> None:
+    def drop(raw):                                             # unreadable index -> raises before anything changes
+        ids = [i for i in _parse_auth_ids(raw) if i != aid]
+        return json.dumps(ids) if ids else None
+    vault_store.update(_AUTH_INDEX, drop)
     vault_store.delete(_AUTH_PREFIX + aid)
-    ids = [i for i in _auth_ids() if i != aid]
-    if ids:
-        vault_store.put(_AUTH_INDEX, json.dumps(ids))
-    else:
-        vault_store.delete(_AUTH_INDEX)
 
 
 def _migrate_single_secret() -> None:
@@ -214,19 +219,17 @@ def rename_totp(auth_id: str, label: str) -> None:
         _auth_save(rec)
 
 
-def _passkeys() -> list:
+def _parse_passkeys(raw) -> list:
     try:
-        out = json.loads(vault_store.get(_PASSKEYS) or "[]")
+        out = json.loads(raw or "[]")
         return out if isinstance(out, list) else []
     except ValueError:
         return []
 
 
-def _save_passkeys(creds: list) -> None:
-    if creds:
-        vault_store.put(_PASSKEYS, json.dumps(creds))
-    else:
-        vault_store.delete(_PASSKEYS)
+def _passkeys() -> list:
+    # Strict: an unreadable list raises SecretsUnavailable instead of reading as "no passkeys" (L9.344 v4).
+    return _parse_passkeys(vault_store.get_strict(_PASSKEYS))
 
 
 def methods_set_up() -> dict:
@@ -467,8 +470,13 @@ def satisfiable(policy: dict, have: dict, auth_ids=None) -> str:
 
 # ── failures and lockout (per scope + across scopes, exponential) ───────────────────────────────────────────────
 def _fails_load() -> dict:
+    # Strict: unreadable counters raise SecretsUnavailable (fail closed), never read as "no failures" (L9.344 v4).
+    return _parse_fails(vault_store.get_strict(_FAILS))
+
+
+def _parse_fails(raw) -> dict:
     try:
-        state = json.loads(vault_store.get(_FAILS) or "{}")
+        state = json.loads(raw or "{}")
     except ValueError:
         state = {}
     if not isinstance(state, dict):
@@ -479,15 +487,21 @@ def _fails_load() -> dict:
     return state
 
 
-def _fails_save(state: dict) -> None:
+def _fails_dump(state: dict):
     scopes = state.get("scopes", {})
     if len(scopes) > 256:                                      # keep the busiest; a counter is never lost silently
         keep = sorted(scopes.items(), key=lambda kv: (kv[0] == "*", kv[1].get("count", 0)), reverse=True)[:256]
         state["scopes"] = dict(keep)
-    if state["scopes"]:
-        vault_store.put(_FAILS, json.dumps(state))
-    else:
-        vault_store.delete(_FAILS)
+    return json.dumps(state) if state["scopes"] else None
+
+
+def _fails_update(change) -> None:
+    """Atomic read-modify-write of the failure counters; an unreadable entry raises and nothing is reset."""
+    def fn(raw):
+        state = _parse_fails(raw)
+        change(state)
+        return _fails_dump(state)
+    vault_store.update(_FAILS, fn)
 
 
 def _remaining(entry: dict, limit: int, t: float) -> float:
@@ -512,19 +526,20 @@ def _lockout_for(count: int, limit: int) -> float:
 
 def _fail(now: Optional[float], scope: Optional[str] = None) -> None:
     t = time.time() if now is None else now
-    state = _fails_load()
-    for name, limit in ((scope or "manage", MAX_FAILS), ("*", MAX_FAILS_ALL)):
-        e = state["scopes"].setdefault(name, {"count": 0, "until": 0})
-        e["count"] = int(e.get("count", 0)) + 1
-        e["until"] = t + _lockout_for(e["count"], limit)
-    _fails_save(state)
+
+    def bump(state):
+        for name, limit in ((scope or "manage", MAX_FAILS), ("*", MAX_FAILS_ALL)):
+            e = state["scopes"].setdefault(name, {"count": 0, "until": 0})
+            e["count"] = int(e.get("count", 0)) + 1
+            e["until"] = t + _lockout_for(e["count"], limit)
+    _fails_update(bump)
 
 
 def _succeeded(scope: Optional[str] = None) -> None:
-    state = _fails_load()
-    state["scopes"].pop(scope or "manage", None)
-    state["scopes"].pop("*", None)
-    _fails_save(state)
+    def clear(state):
+        state["scopes"].pop(scope or "manage", None)
+        state["scopes"].pop("*", None)
+    _fails_update(clear)
 
 
 def _lockout_message(wait: float) -> str:
@@ -900,14 +915,16 @@ def passkey_register_finish(challenge_id: str, credential: dict, origins) -> dic
     out = verify_registration(client_data_json=unb64url(resp.get("clientDataJSON")),
                               attestation_object=unb64url(resp.get("attestationObject")),
                               challenge=c["challenge"], origins=origins, rp_id=c["rp_id"])
-    with _lock:
-        creds = _passkeys()
+    rec = {**out, "rp_id": c["rp_id"], "label": c.get("label") or "Passkey", "created": int(time.time()),
+           "last_used": 0, "kind": c.get("pk_kind") or "any"}
+
+    def add(raw):                                              # unreadable list -> SecretsUnavailable, no write
+        creds = _parse_passkeys(raw)
         if any(hmac.compare_digest(x["id"], out["id"]) for x in creds):
             raise PermissionError("This passkey is already registered here.")
-        rec = {**out, "rp_id": c["rp_id"], "label": c.get("label") or "Passkey", "created": int(time.time()),
-               "last_used": 0, "kind": c.get("pk_kind") or "any"}
-        creds.append(rec)
-        _save_passkeys(creds)
+        return json.dumps(creds + [rec])
+    with _lock:
+        vault_store.update(_PASSKEYS, add)
     return _public_passkey(rec)
 
 
@@ -921,11 +938,16 @@ def passkeys_public() -> list:
 
 
 def remove_passkey(cred_id: str) -> bool:
-    with _lock:
-        creds = _passkeys()
+    removed = []
+
+    def drop(raw):
+        creds = _parse_passkeys(raw)
         keep = [c for c in creds if c["id"] != str(cred_id)]
-        _save_passkeys(keep)
-    return len(keep) != len(creds)
+        removed.append(len(keep) != len(creds))
+        return json.dumps(keep) if keep else None
+    with _lock:
+        vault_store.update(_PASSKEYS, drop)
+    return removed[0]
 
 
 def passkey_challenge(rp_id: str) -> dict:
@@ -968,7 +990,15 @@ def _check_passkey(factor: dict, origins) -> tuple:
 
     def commit():
         rec["sign_count"], rec["last_used"] = count, int(time.time())
-        _save_passkeys(creds)
+
+        def stamp(raw):                                        # re-read under the store lock: no lost update
+            cur = _parse_passkeys(raw)
+            for x in cur:
+                if x.get("id") == rec["id"] and x.get("rp_id") == rec.get("rp_id"):
+                    x["sign_count"], x["last_used"] = rec["sign_count"], rec["last_used"]
+            return json.dumps(cur) if cur else None
+        with _lock:
+            vault_store.update(_PASSKEYS, stamp)
     return True, "Verified with your passkey.", commit, rec.get("label") or "Passkey"
 
 

@@ -1141,7 +1141,7 @@ def author_import(body: dict) -> dict:
     if L.ed25519_public(priv) != p["author_pub"]:
         raise _BadRequest(NOT_THIS_AUTHOR)
     backup = None
-    cur = L.author_private_key(create=False)
+    cur = L.current_author_key()                               # strict: an unreadable key is never replaced
     if cur and cur != priv:
         if not (body.get("replace") is True and body.get("confirm") == "replace"):
             raise VaultError(L.OTHER_AUTHOR_KEY)

@@ -166,7 +166,11 @@ def _kr_set(service: str, name: str, value: str) -> None:
 
 def _kr_get(service: str, name: str):
     raw = _KR.get_password(service, name)
-    if not raw or not raw.startswith(_KR_MARK):
+    if raw is None:
+        return None
+    if raw == "":
+        raise SecretsUnavailable(f"secret {name} is present but empty")
+    if not raw.startswith(_KR_MARK):
         return raw
     parts = []
     for i in range(_kr_pieces(service, name)):
@@ -441,7 +445,11 @@ def _kr_get_strict(service: str, name: str) -> Optional[str]:
         raw = _KR.get_password(service, name)
     except Exception as exc:  # noqa: BLE001
         raise SecretsUnavailable(f"secret {name} could not be read: {type(exc).__name__}") from exc
-    if not raw or not raw.startswith(_KR_MARK):
+    if raw is None:
+        return None
+    if raw == "":
+        raise SecretsUnavailable(f"secret {name} is present but empty")
+    if not raw.startswith(_KR_MARK):
         return raw
     try:
         n = int(raw[len(_KR_MARK):])
@@ -450,17 +458,26 @@ def _kr_get_strict(service: str, name: str) -> Optional[str]:
         raise SecretsUnavailable(f"secret {name} could not be read: {type(exc).__name__}") from exc
     if any(p is None for p in parts):
         raise SecretsUnavailable(f"secret {name} is incomplete (a piece is missing)")
-    return "".join(parts)
+    joined = "".join(parts)
+    if not joined:
+        raise SecretsUnavailable(f"secret {name} is present but empty")
+    return joined
 
 
 def _enc_decrypt_entry(blob: dict, scope: str, name: str) -> Optional[str]:
-    ct = blob.get("data", {}).get(scope, {}).get(name)
-    if not ct:
+    entries = blob.get("data", {}).get(scope, {})
+    if name not in entries:
         return None
+    ct = entries[name]
+    if not ct or not isinstance(ct, str):                     # present but empty / damaged: never "absent"
+        raise SecretsUnavailable(f"secret {scope}/{name} is present but empty or damaged")
     try:
-        return _enc_fernet(blob).decrypt(ct.encode("ascii")).decode("utf-8")
+        value = _enc_fernet(blob).decrypt(ct.encode("ascii")).decode("utf-8")
     except Exception as exc:  # noqa: BLE001
         raise SecretsUnavailable(f"secret {scope}/{name} could not be decrypted: {type(exc).__name__}") from exc
+    if not value:
+        raise SecretsUnavailable(f"secret {scope}/{name} is present but empty")
+    return value
 
 
 def get_or_create(scope: str, name: str, factory) -> str:
@@ -501,6 +518,63 @@ def get_or_create(scope: str, name: str, factory) -> str:
                 raise
             except Exception as exc:  # noqa: BLE001
                 raise SecretsUnavailable(f"secret {scope}/{name} could not be read: {type(exc).__name__}") from exc
+        raise RuntimeError("H2Vault has no place to keep secrets: install 'cryptography' (or 'keyring'). It never "
+                           "stores secrets in plaintext.")
+
+
+def update(scope: str, name: str, fn) -> Optional[str]:
+    """Atomic read-modify-write: ``fn(current)`` gets the value (None only when truly absent) and returns the new
+    value, or None to delete the entry. The strict read and the write happen under one cross-process lock, so a
+    concurrent writer is never lost. Raises SecretsUnavailable when the current value cannot be read - ``fn`` is then
+    never called and nothing is written (a counter or list is never reset over an unreadable entry)."""
+    _validate(scope, name)
+    with _LOCK:
+        if _BACKEND == "keyring":
+            try:
+                lock = _file_lock()
+            except Exception as exc:  # noqa: BLE001
+                raise SecretsUnavailable(f"secret {scope}/{name}: lock unavailable") from exc
+            try:
+                with lock:
+                    new = fn(_kr_get_strict(_kr_service(scope), name))
+                    if new is None:
+                        delete(scope, name)
+                    else:
+                        set_(scope, name, new)
+                    return new
+            except TimeoutError as exc:
+                raise SecretsUnavailable(f"secret {scope}/{name}: store is locked") from exc
+        if _BACKEND == "enc-file":
+            try:
+                lock = _file_lock()
+                lock.__enter__()
+            except Exception as exc:  # noqa: BLE001
+                raise SecretsUnavailable(f"secret {scope}/{name}: store is locked or unavailable") from exc
+            try:
+                try:
+                    blob = _enc_load()
+                    cur = _enc_decrypt_entry(blob, scope, name)
+                    fernet = _enc_fernet(blob)
+                except SecretsUnavailable:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    raise SecretsUnavailable(f"secret {scope}/{name} could not be read: {type(exc).__name__}") \
+                        from exc
+                new = fn(cur)
+                data = blob.setdefault("data", {})
+                if new is None:
+                    if name in data.get(scope, {}):
+                        del data[scope][name]
+                        if not data[scope]:
+                            data.pop(scope, None)
+                        _enc_save(blob)
+                    return None
+                _check_value(new)
+                data.setdefault(scope, {})[name] = fernet.encrypt(new.encode("utf-8")).decode("ascii")
+                _enc_save(blob)
+                return new
+            finally:
+                lock.__exit__(None, None, None)
         raise RuntimeError("H2Vault has no place to keep secrets: install 'cryptography' (or 'keyring'). It never "
                            "stores secrets in plaintext.")
 
