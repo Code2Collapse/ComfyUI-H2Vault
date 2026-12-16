@@ -2568,13 +2568,6 @@ function protectWholeWorkflow() {
 
 app.registerExtension({
   name: "H2Vault.Vault",
-  settings: [{                                  // read by provisionMode(); was never registered (always "auto")
-    id: PROVISION_SETTING, category: ["H2Vault", "Vault", "Downloads"],
-    name: "When a vault needs models or custom nodes",
-    type: "combo", defaultValue: "auto", options: ["auto", "ask", "never"],
-    tooltip: "auto: download / install in the background when the workflow opens. ask: show what is needed and " +
-      "wait for your click. never: do nothing (a run then says what is missing).",
-  }],
   commands: [
     { id: "h2vault.protect.sealed", label: "H2Vault: Protect selection (sealed, authorized installations)",
       icon: "pi pi-lock", function: () => lockSelection(app.canvas, "sealed_installs") },
